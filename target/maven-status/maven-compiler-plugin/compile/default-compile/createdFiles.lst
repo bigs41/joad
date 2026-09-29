@@ -4,6 +4,7 @@ com\loadtest\gui\MainViewController$4.class
 com\loadtest\util\ProjectStorage.class
 com\loadtest\model\KeyValuePair.class
 com\loadtest\gui\MainViewController$6.class
+com\loadtest\model\EnvironmentProfile.class
 com\loadtest\model\HttpMethod.class
 com\loadtest\model\VariableExtractor.class
 com\loadtest\util\CurlImporter.class

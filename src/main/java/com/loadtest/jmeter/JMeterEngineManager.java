@@ -6,6 +6,7 @@ import com.loadtest.model.*;
 import org.apache.jmeter.assertions.DurationAssertion;
 import org.apache.jmeter.assertions.ResponseAssertion;
 import org.apache.jmeter.config.Arguments;
+import org.apache.jmeter.config.Argument;
 import org.apache.jmeter.config.CSVDataSet;
 import org.apache.jmeter.control.LoopController;
 import org.apache.jmeter.control.GenericController;
@@ -162,7 +163,17 @@ public class JMeterEngineManager {
         TestPlan testPlan = new TestPlan(project.getName());
         testPlan.setFunctionalMode(false);
         testPlan.setSerialized(false);
-        testPlan.setUserDefinedVariables(new Arguments());
+        Arguments environmentVariables = new Arguments();
+        EnvironmentProfile activeEnvironment = getActiveEnvironment(project);
+        if (activeEnvironment != null && activeEnvironment.getVariables() != null) {
+            for (KeyValuePair variable : activeEnvironment.getVariables()) {
+                if (variable.isEnabled() && variable.getKey() != null && !variable.getKey().trim().isEmpty()) {
+                    environmentVariables.addArgument(new Argument(variable.getKey().trim(),
+                            variable.getValue() == null ? "" : variable.getValue()));
+                }
+            }
+        }
+        testPlan.setUserDefinedVariables(environmentVariables);
 
         ListedHashTree testPlanTree = (ListedHashTree) rootTree.add(testPlan);
 
@@ -235,7 +246,10 @@ public class JMeterEngineManager {
                 for (TestStep step : testCase.getSteps()) {
                     if (!step.isEnabled()) continue;
 
-                    addStepToTree(threadGroupTree, project.getBaseUrl(), module.getName(), testCase.getName(), step);
+                    addStepToTree(threadGroupTree,
+                            activeEnvironment != null ? activeEnvironment.getBaseUrl() : project.getBaseUrl(),
+                            activeEnvironment != null,
+                            module.getName(), testCase.getName(), step);
                 }
             }
         }
@@ -243,7 +257,7 @@ public class JMeterEngineManager {
         return rootTree;
     }
 
-    private void addStepToTree(ListedHashTree parentTree, String defaultBaseUrl,
+    private void addStepToTree(ListedHashTree parentTree, String defaultBaseUrl, boolean useEnvironmentBase,
                                String moduleName, String caseName, TestStep step) {
         HttpRequestConfig req = step.getRequest();
         HTTPSamplerProxy sampler = new HTTPSamplerProxy();
@@ -257,12 +271,11 @@ public class JMeterEngineManager {
 
         sampler.setName(stepFullName);
 
-        String targetUrl = req.getUrl() != null ? req.getUrl().trim() : "";
-        if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://") && defaultBaseUrl != null && !defaultBaseUrl.isEmpty()) {
-            String prefix = defaultBaseUrl.endsWith("/") ? defaultBaseUrl.substring(0, defaultBaseUrl.length() - 1) : defaultBaseUrl;
-            String sub = targetUrl.startsWith("/") ? targetUrl : "/" + targetUrl;
-            targetUrl = prefix + sub;
-        }
+        // Keep legacy absolute step URLs when no environment profile is configured.
+        // Once a profile is selected, its base URL intentionally replaces the origin.
+        String targetUrl = useEnvironmentBase
+                ? resolveUrl(req.getUrl(), defaultBaseUrl)
+                : resolveRelativeUrl(req.getUrl(), defaultBaseUrl);
 
         try {
             URI uri = URI.create(targetUrl);
@@ -403,6 +416,46 @@ public class JMeterEngineManager {
             timer.setName("Think Time (" + step.getDelayMs() + "ms)");
             timer.setDelay(String.valueOf(step.getDelayMs()));
             samplerTree.add(timer);
+        }
+    }
+
+    private EnvironmentProfile getActiveEnvironment(Project project) {
+        if (project.getEnvironments() != null && !project.getEnvironments().isEmpty()) {
+            for (EnvironmentProfile profile : project.getEnvironments()) {
+                if (profile.getName() != null && profile.getName().equals(project.getActiveEnvironment())) return profile;
+            }
+            return project.getEnvironments().get(0);
+        }
+        return null;
+    }
+
+    private String resolveRelativeUrl(String requestUrl, String baseUrl) {
+        String request = requestUrl == null ? "" : requestUrl.trim();
+        try {
+            URI requestUri = URI.create(request);
+            if (requestUri.isAbsolute()) return request;
+        } catch (Exception ignored) {
+            return request;
+        }
+        return resolveUrl(request, baseUrl);
+    }
+
+    private String resolveUrl(String requestUrl, String baseUrl) {
+        String request = requestUrl == null ? "" : requestUrl.trim();
+        String base = baseUrl == null ? "" : baseUrl.trim();
+        if (base.isEmpty()) return request;
+        try {
+            URI baseUri = URI.create(base.endsWith("/") ? base.substring(0, base.length() - 1) : base);
+            URI requestUri = URI.create(request);
+            String path = requestUri.getRawPath() == null ? "/" : requestUri.getRawPath();
+            String query = requestUri.getRawQuery();
+            String combinedPath = (baseUri.getRawPath() == null ? "" : baseUri.getRawPath().replaceAll("/+$", ""))
+                    + (path.startsWith("/") ? path : "/" + path);
+            return new URI(baseUri.getScheme(), baseUri.getRawAuthority(), combinedPath,
+                    query, null).toString();
+        } catch (Exception ignored) {
+            String prefix = base.replaceAll("/+$", "");
+            return prefix + "/" + request.replaceAll("^/+", "");
         }
     }
 

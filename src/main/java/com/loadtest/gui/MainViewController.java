@@ -40,6 +40,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.function.Consumer;
 
 public class MainViewController {
     private final Stage primaryStage;
@@ -52,6 +53,7 @@ public class MainViewController {
     private Label statusPill;
     private Button btnRun;
     private Button btnStop;
+    private Button btnEnvironment;
     private TreeView<Object> projectTreeView;
     private TabPane centerTabPane;
 
@@ -62,6 +64,7 @@ public class MainViewController {
     private TextField txtStepName;
     private CheckBox chkStepEnabled;
     private ComboBox<HttpMethod> cmbMethod;
+    private Label lblBaseUrlBadge;
     private TextField txtUrl;
     private TableView<KeyValuePair> tblHeaders;
     private TableView<KeyValuePair> tblParams;
@@ -113,6 +116,7 @@ public class MainViewController {
     public MainViewController(Stage primaryStage) {
         this.primaryStage = primaryStage;
         this.currentProject = ProjectStorage.loadSystemProjectOrDefault(Project.createDefaultSample());
+        ensureEnvironmentProfiles();
     }
 
     public BorderPane buildUI() {
@@ -179,15 +183,21 @@ public class MainViewController {
         btnOpen.getStyleClass().add("btn-secondary");
         btnOpen.setOnAction(e -> handleOpenProject());
 
+        btnEnvironment = new Button("⚙ Environments");
+        btnEnvironment.getStyleClass().add("btn-secondary");
+        btnEnvironment.setOnAction(e -> showEnvironmentDialog());
+        updateEnvironmentButtonText();
+
         Button btnReset = new Button("🔄 Sample Template");
         btnReset.getStyleClass().add("btn-secondary");
         btnReset.setOnAction(e -> {
             currentProject = Project.createDefaultSample();
             refreshProjectTree();
             loadVUserToForm();
+            updateEnvironmentButtonText();
         });
 
-        header.getChildren().addAll(brandBox, spacer, statusPill, btnRun, btnStop, btnSave, btnOpen, btnReset);
+        header.getChildren().addAll(brandBox, spacer, statusPill, btnRun, btnStop, btnSave, btnEnvironment, btnOpen, btnReset);
         return header;
     }
 
@@ -225,6 +235,7 @@ public class MainViewController {
         VBox.setVgrow(projectTreeView, Priority.ALWAYS);
 
         projectTreeView.getSelectionModel().selectedItemProperty().addListener((obs, oldVal, newVal) -> {
+            syncCurrentStepTablesToModel();
             if (newVal != null && newVal.getValue() instanceof TestStep step) {
                 selectedStep = step;
                 loadStepToEditor(step);
@@ -365,8 +376,15 @@ public class MainViewController {
             }
         });
 
+        lblBaseUrlBadge = new Label();
+        lblBaseUrlBadge.setStyle("-fx-background-color: #1e293b; -fx-text-fill: #60a5fa; " +
+                "-fx-padding: 6 10; -fx-border-color: #3b82f6; -fx-border-radius: 4; " +
+                "-fx-background-radius: 4; -fx-font-size: 12px; -fx-font-weight: bold; -fx-cursor: hand;");
+        lblBaseUrlBadge.setOnMouseClicked(e -> showEnvironmentDialog());
+        updateEnvironmentButtonText();
+
         txtUrl = new TextField();
-        txtUrl.setPromptText("URL or Path (supports ${var} e.g. https://httpbin.org/get?user=${username})");
+        txtUrl.setPromptText("Path (e.g. /api/home) or full URL (supports ${var})");
         HBox.setHgrow(txtUrl, Priority.ALWAYS);
         txtUrl.textProperty().addListener((obs, o, n) -> {
             if (selectedStep != null) selectedStep.getRequest().setUrl(n);
@@ -380,7 +398,17 @@ public class MainViewController {
         btnTestRequest.getStyleClass().add("btn-action-small");
         btnTestRequest.setOnAction(e -> testSelectedRequest(btnTestRequest));
 
-        urlRow.getChildren().addAll(cmbMethod, txtUrl, btnImportCurl, btnTestRequest);
+        Button btnSaveStep = new Button("💾 Save Step");
+        btnSaveStep.getStyleClass().add("btn-secondary");
+        btnSaveStep.setOnAction(e -> {
+            syncCurrentStepTablesToModel();
+            try {
+                ProjectStorage.saveSystemProject(currentProject);
+            } catch (Exception ignored) {}
+            showAlert(Alert.AlertType.INFORMATION, "Step Saved", "บันทึกข้อมูล Step เรียบร้อยแล้ว");
+        });
+
+        urlRow.getChildren().addAll(cmbMethod, lblBaseUrlBadge, txtUrl, btnImportCurl, btnTestRequest, btnSaveStep);
 
         // Sub Tabs for Step details
         TabPane stepSubTabs = new TabPane();
@@ -467,13 +495,7 @@ public class MainViewController {
         Task<String> task = new Task<>() {
             @Override
             protected String call() throws Exception {
-                String targetUrl = requestConfig.getUrl() == null ? "" : requestConfig.getUrl().trim();
-                if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
-                    String baseUrl = currentProject.getBaseUrl();
-                    if (baseUrl != null && !baseUrl.isBlank()) {
-                        targetUrl = baseUrl.replaceAll("/+$", "") + "/" + targetUrl.replaceAll("^/+", "");
-                    }
-                }
+                String targetUrl = resolveUrlForEnvironment(requestConfig.getUrl());
                 targetUrl = appendQueryParams(targetUrl, requestConfig.getQueryParams());
 
                 HttpRequest.Builder builder = HttpRequest.newBuilder()
@@ -483,14 +505,14 @@ public class MainViewController {
                     for (KeyValuePair header : requestConfig.getHeaders()) {
                         if (!header.isEnabled() || header.getKey() == null || header.getKey().isBlank()) continue;
                         try {
-                            builder.header(header.getKey().trim(), header.getValue() == null ? "" : header.getValue());
+                            builder.header(header.getKey().trim(), resolveEnvironmentValue(header.getValue()));
                         } catch (IllegalArgumentException ignored) {
                             // HttpClient rejects restricted headers such as Host/Content-Length.
                         }
                     }
                 }
 
-                String body = requestConfig.getBody() == null ? "" : requestConfig.getBody();
+                String body = resolveEnvironmentValue(requestConfig.getBody());
                 HttpRequest.BodyPublisher publisher = requestConfig.getBodyType() == HttpRequestConfig.BodyType.NONE
                         ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8);
@@ -577,10 +599,41 @@ public class MainViewController {
             if (!param.isEnabled() || param.getKey() == null || param.getKey().isBlank()) continue;
             result.append(hasQuery ? '&' : '?');
             hasQuery = true;
-            result.append(URLEncoder.encode(param.getKey(), StandardCharsets.UTF_8));
-            result.append('=').append(URLEncoder.encode(param.getValue() == null ? "" : param.getValue(), StandardCharsets.UTF_8));
+            result.append(URLEncoder.encode(resolveEnvironmentValue(param.getKey()), StandardCharsets.UTF_8));
+            result.append('=').append(URLEncoder.encode(resolveEnvironmentValue(param.getValue()), StandardCharsets.UTF_8));
         }
         return result.toString();
+    }
+
+    private String resolveEnvironmentValue(String value) {
+        if (value == null) return "";
+        EnvironmentProfile profile = findEnvironment(currentProject.getActiveEnvironment());
+        if (profile == null || profile.getVariables() == null) return value;
+        String resolved = value;
+        for (KeyValuePair variable : profile.getVariables()) {
+            if (variable.getKey() != null) {
+                resolved = resolved.replace("${" + variable.getKey() + "}",
+                        variable.getValue() == null ? "" : variable.getValue());
+            }
+        }
+        return resolved;
+    }
+
+    private String resolveUrlForEnvironment(String requestUrl) {
+        String request = resolveEnvironmentValue(requestUrl == null ? "" : requestUrl.trim());
+        EnvironmentProfile profile = findEnvironment(currentProject.getActiveEnvironment());
+        String base = profile == null ? currentProject.getBaseUrl() : profile.getBaseUrl();
+        if (base == null || base.isBlank()) return request;
+        try {
+            URI baseUri = URI.create(base.replaceAll("/+$", ""));
+            URI requestUri = URI.create(request);
+            String path = requestUri.getRawPath() == null ? "/" : requestUri.getRawPath();
+            String basePath = baseUri.getRawPath() == null ? "" : baseUri.getRawPath().replaceAll("/+$", "");
+            return new URI(baseUri.getScheme(), baseUri.getRawAuthority(), basePath + path,
+                    requestUri.getRawQuery(), null).toString();
+        } catch (Exception ignored) {
+            return base.replaceAll("/+$", "") + "/" + request.replaceAll("^/+", "");
+        }
     }
 
     private void showRequestResult(String result) {
@@ -860,19 +913,19 @@ public class MainViewController {
 
         TableColumn<VariableExtractor, String> colVar = new TableColumn<>("Variable Name");
         colVar.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getVariableName()));
-        colVar.setCellFactory(TextFieldTableCell.forTableColumn());
+        colVar.setCellFactory(column -> commitOnFocusLostCell());
         colVar.setOnEditCommit(e -> e.getRowValue().setVariableName(e.getNewValue()));
         colVar.setPrefWidth(160);
 
         TableColumn<VariableExtractor, String> colExpr = new TableColumn<>("JSONPath / Regex Expression");
         colExpr.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getExpression()));
-        colExpr.setCellFactory(TextFieldTableCell.forTableColumn());
+        colExpr.setCellFactory(column -> commitOnFocusLostCell());
         colExpr.setOnEditCommit(e -> e.getRowValue().setExpression(e.getNewValue()));
         colExpr.setPrefWidth(240);
 
         TableColumn<VariableExtractor, String> colDef = new TableColumn<>("Default Value");
         colDef.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getDefaultValue()));
-        colDef.setCellFactory(TextFieldTableCell.forTableColumn());
+        colDef.setCellFactory(column -> commitOnFocusLostCell());
         colDef.setOnEditCommit(e -> e.getRowValue().setDefaultValue(e.getNewValue()));
         colDef.setPrefWidth(120);
 
@@ -926,7 +979,7 @@ public class MainViewController {
 
         TableColumn<StepAssertion, String> colExp = new TableColumn<>("Expected Value");
         colExp.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getExpectedValue()));
-        colExp.setCellFactory(TextFieldTableCell.forTableColumn());
+        colExp.setCellFactory(column -> commitOnFocusLostCell());
         colExp.setOnEditCommit(e -> e.getRowValue().setExpectedValue(e.getNewValue()));
         colExp.setPrefWidth(260);
 
@@ -1187,14 +1240,15 @@ public class MainViewController {
         VBox container = new VBox(12);
         container.setPadding(new Insets(12));
 
-        // 8 KPI Metric Cards
+        // 8 KPI Metric Cards (2 rows of 4 cards)
         GridPane kpiGrid = new GridPane();
         kpiGrid.setHgap(10);
         kpiGrid.setVgap(10);
 
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 4; i++) {
             ColumnConstraints col = new ColumnConstraints();
-            col.setPercentWidth(100.0 / 6.0);
+            col.setPercentWidth(25.0);
+            col.setHgrow(Priority.ALWAYS);
             kpiGrid.getColumnConstraints().add(col);
         }
 
@@ -1230,14 +1284,17 @@ public class MainViewController {
         lblAvgBandwidth.getStyleClass().addAll("kpi-value", "kpi-value-blue");
         Node cardAvgBandwidth = createKpiCard("AVG / REQUEST", lblAvgBandwidth, "received bytes");
 
+        // Row 1 (4 boxes)
         kpiGrid.add(cardThreads, 0, 0);
         kpiGrid.add(cardReqs, 1, 0);
         kpiGrid.add(cardErrors, 2, 0);
         kpiGrid.add(cardTps, 3, 0);
-        kpiGrid.add(cardAvgLat, 4, 0);
-        kpiGrid.add(cardP90, 5, 0);
-        kpiGrid.add(cardTotalBandwidth, 6, 0);
-        kpiGrid.add(cardAvgBandwidth, 7, 0);
+
+        // Row 2 (4 boxes)
+        kpiGrid.add(cardAvgLat, 0, 1);
+        kpiGrid.add(cardP90, 1, 1);
+        kpiGrid.add(cardTotalBandwidth, 2, 1);
+        kpiGrid.add(cardAvgBandwidth, 3, 1);
 
         // Real-time Chart
         HBox chartRow = new HBox(10);
@@ -1402,6 +1459,8 @@ public class MainViewController {
     private Node createKpiCard(String title, Label valueLabel, String unit) {
         VBox box = new VBox(4);
         box.getStyleClass().add("kpi-card");
+        box.setMaxWidth(Double.MAX_VALUE);
+        GridPane.setHgrow(box, Priority.ALWAYS);
         Label lblT = new Label(title);
         lblT.getStyleClass().add("kpi-title");
         Label lblU = new Label(unit);
@@ -1652,6 +1711,7 @@ public class MainViewController {
             txtPostScript.setText(step.getPostScript() != null ? step.getPostScript() : "");
         }
         tblAssertions.setItems(FXCollections.observableArrayList(step.getAssertions()));
+        updateEnvironmentButtonText();
     }
 
     private void loadVUserToForm() {
@@ -1728,6 +1788,7 @@ public class MainViewController {
     }
 
     private void handleSaveCase() {
+        syncCurrentStepTablesToModel();
         TestCase testCase = getSelectedTestCase();
         if (testCase == null) {
             showAlert(Alert.AlertType.INFORMATION, "Save Case", "Select a test case or one of its steps first.");
@@ -1771,11 +1832,256 @@ public class MainViewController {
         if (file != null) {
             try {
                 currentProject = ProjectStorage.loadProject(file);
+                ensureEnvironmentProfiles();
+                updateEnvironmentButtonText();
                 refreshProjectTree();
                 loadVUserToForm();
                 showAlert(Alert.AlertType.INFORMATION, "Project Loaded", "Loaded project: " + currentProject.getName());
             } catch (Exception e) {
                 showAlert(Alert.AlertType.ERROR, "Load Failed", e.getMessage());
+            }
+        }
+    }
+
+    private void ensureEnvironmentProfiles() {
+        if (currentProject.getEnvironments() == null) {
+            currentProject.setEnvironments(new ArrayList<>());
+        }
+        if (currentProject.getEnvironments().isEmpty()) {
+            EnvironmentProfile profile = new EnvironmentProfile("Default",
+                    currentProject.getBaseUrl() == null ? "" : currentProject.getBaseUrl());
+            currentProject.getEnvironments().add(profile);
+            currentProject.setActiveEnvironment(profile.getName());
+        }
+        for (EnvironmentProfile profile : currentProject.getEnvironments()) {
+            if (profile.getVariables() == null) profile.setVariables(new ArrayList<>());
+        }
+        if (currentProject.getActiveEnvironment() == null || currentProject.getActiveEnvironment().isBlank()
+                || findEnvironment(currentProject.getActiveEnvironment()) == null) {
+            currentProject.setActiveEnvironment(currentProject.getEnvironments().get(0).getName());
+        }
+        EnvironmentProfile active = findEnvironment(currentProject.getActiveEnvironment());
+        if (active != null) currentProject.setBaseUrl(active.getBaseUrl());
+        updateEnvironmentButtonText();
+    }
+
+    private EnvironmentProfile findEnvironment(String name) {
+        if (name == null || currentProject.getEnvironments() == null) return null;
+        return currentProject.getEnvironments().stream()
+                .filter(profile -> name.equals(profile.getName()))
+                .findFirst().orElse(null);
+    }
+
+    private void showEnvironmentDialog() {
+        ensureEnvironmentProfiles();
+        Dialog<ButtonType> dialog = new Dialog<>();
+        dialog.initOwner(primaryStage);
+        if (primaryStage != null && primaryStage.getScene() != null) {
+            dialog.getDialogPane().getStylesheets().addAll(primaryStage.getScene().getStylesheets());
+        }
+        dialog.setTitle("Environment Settings");
+        dialog.setHeaderText("Select Base URL and variables for Test Request / Load Test");
+
+        ComboBox<EnvironmentProfile> profiles = new ComboBox<>(FXCollections.observableArrayList(currentProject.getEnvironments()));
+        profiles.setMaxWidth(Double.MAX_VALUE);
+        profiles.setValue(findEnvironment(currentProject.getActiveEnvironment()));
+
+        TextField txtName = new TextField();
+        TextField txtBaseUrl = new TextField();
+        HBox.setHgrow(txtName, Priority.ALWAYS);
+        HBox.setHgrow(txtBaseUrl, Priority.ALWAYS);
+
+        TableView<KeyValuePair> variables = new TableView<>();
+        variables.setEditable(true);
+        VBox.setVgrow(variables, Priority.ALWAYS);
+
+        TableColumn<KeyValuePair, Boolean> colEn = new TableColumn<>("En");
+        colEn.setCellValueFactory(cell -> new SimpleBooleanProperty(cell.getValue().isEnabled()));
+        colEn.setCellFactory(CheckBoxTableCell.forTableColumn(colEn));
+        colEn.setPrefWidth(45);
+
+        TableColumn<KeyValuePair, String> keyColumn = new TableColumn<>("Variable");
+        keyColumn.setCellValueFactory(cell -> new SimpleStringProperty(cell.getValue().getKey()));
+        keyColumn.setCellFactory(column -> commitOnFocusLostCell());
+        keyColumn.setOnEditCommit(event -> event.getRowValue().setKey(event.getNewValue()));
+        keyColumn.setPrefWidth(220);
+
+        TableColumn<KeyValuePair, String> valueColumn = new TableColumn<>("Value");
+        valueColumn.setCellValueFactory(cell -> new SimpleStringProperty(cell.getValue().getValue()));
+        valueColumn.setCellFactory(column -> commitOnFocusLostCell());
+        valueColumn.setOnEditCommit(event -> event.getRowValue().setValue(event.getNewValue()));
+        valueColumn.setPrefWidth(380);
+
+        variables.getColumns().addAll(colEn, keyColumn, valueColumn);
+
+        final boolean[] isUpdatingCombo = {false};
+
+        Consumer<EnvironmentProfile> saveCurrentFormToProfile = (profile) -> {
+            if (profile == null) return;
+            variables.edit(-1, null);
+            String name = txtName.getText() == null ? "" : txtName.getText().trim();
+            if (!name.isEmpty()) {
+                profile.setName(name);
+            }
+            profile.setBaseUrl(txtBaseUrl.getText() == null ? "" : txtBaseUrl.getText().trim());
+            profile.setVariables(new ArrayList<>(variables.getItems()));
+        };
+
+        Consumer<EnvironmentProfile> loadProfile = (profile) -> {
+            if (profile == null) return;
+            txtName.setText(profile.getName());
+            txtBaseUrl.setText(profile.getBaseUrl() == null ? "" : profile.getBaseUrl());
+            variables.setItems(FXCollections.observableArrayList(profile.getVariables() != null ? profile.getVariables() : new ArrayList<>()));
+        };
+
+        profiles.valueProperty().addListener((obs, oldValue, newValue) -> {
+            if (isUpdatingCombo[0]) return;
+            if (oldValue != null) {
+                saveCurrentFormToProfile.accept(oldValue);
+            }
+            if (newValue != null) {
+                loadProfile.accept(newValue);
+            }
+        });
+
+        if (profiles.getValue() != null) {
+            loadProfile.accept(profiles.getValue());
+        }
+
+        Button btnNew = new Button("+ New");
+        btnNew.getStyleClass().add("btn-action-small");
+        btnNew.setOnAction(event -> {
+            saveCurrentFormToProfile.accept(profiles.getValue());
+            EnvironmentProfile profile = new EnvironmentProfile("New Environment", "http://localhost:3333");
+            currentProject.getEnvironments().add(profile);
+            isUpdatingCombo[0] = true;
+            profiles.setItems(FXCollections.observableArrayList(currentProject.getEnvironments()));
+            profiles.setValue(profile);
+            isUpdatingCombo[0] = false;
+            loadProfile.accept(profile);
+        });
+
+        Button btnSaveProfile = new Button("💾 บันทึก Env");
+        btnSaveProfile.getStyleClass().add("btn-action-small");
+        btnSaveProfile.setOnAction(event -> {
+            EnvironmentProfile profile = profiles.getValue();
+            if (profile == null) return;
+            saveCurrentFormToProfile.accept(profile);
+            currentProject.setActiveEnvironment(profile.getName());
+            currentProject.setBaseUrl(profile.getBaseUrl());
+            updateEnvironmentButtonText();
+            isUpdatingCombo[0] = true;
+            int selIdx = profiles.getSelectionModel().getSelectedIndex();
+            profiles.setItems(FXCollections.observableArrayList(currentProject.getEnvironments()));
+            if (selIdx >= 0 && selIdx < profiles.getItems().size()) {
+                profiles.getSelectionModel().select(selIdx);
+            }
+            isUpdatingCombo[0] = false;
+            try {
+                ProjectStorage.saveSystemProject(currentProject);
+            } catch (Exception ignored) {}
+            showAlert(Alert.AlertType.INFORMATION, "Environment Saved", "บันทึก Environment '" + profile.getName() + "' เรียบร้อยแล้ว");
+        });
+
+        Button btnDelete = new Button("Delete");
+        btnDelete.getStyleClass().add("btn-secondary");
+        btnDelete.setOnAction(event -> {
+            if (profiles.getItems().size() <= 1) {
+                showAlert(Alert.AlertType.WARNING, "Cannot Delete", "At least one environment is required.");
+                return;
+            }
+            EnvironmentProfile profile = profiles.getValue();
+            currentProject.getEnvironments().remove(profile);
+            isUpdatingCombo[0] = true;
+            profiles.getItems().remove(profile);
+            EnvironmentProfile next = profiles.getItems().get(0);
+            profiles.setValue(next);
+            isUpdatingCombo[0] = false;
+            loadProfile.accept(next);
+        });
+
+        Button btnAddVariable = new Button("+ Variable");
+        btnAddVariable.getStyleClass().add("btn-action-small");
+        btnAddVariable.setOnAction(event -> {
+            KeyValuePair variable = new KeyValuePair("name", "value");
+            variables.getItems().add(variable);
+            variables.getSelectionModel().select(variable);
+        });
+
+        Button btnRemoveVariable = new Button("Remove Variable");
+        btnRemoveVariable.getStyleClass().add("btn-secondary");
+        btnRemoveVariable.setOnAction(event -> {
+            KeyValuePair selected = variables.getSelectionModel().getSelectedItem();
+            if (selected != null) variables.getItems().remove(selected);
+        });
+
+        HBox profileActions = new HBox(8, profiles, btnNew, btnSaveProfile, btnDelete);
+        HBox.setHgrow(profiles, Priority.ALWAYS);
+        HBox urlRow = new HBox(8, new Label("Name:"), txtName, new Label("Base URL:"), txtBaseUrl);
+        HBox.setHgrow(txtName, Priority.ALWAYS);
+        HBox.setHgrow(txtBaseUrl, Priority.ALWAYS);
+        HBox variableActions = new HBox(8, btnAddVariable, btnRemoveVariable);
+        VBox content = new VBox(10, profileActions, urlRow, new Label("Environment Variables"), variables, variableActions);
+        content.setPadding(new Insets(8));
+        content.setPrefSize(760, 500);
+
+        dialog.getDialogPane().setContent(content);
+
+        ButtonType btnSaveType = new ButtonType("💾 บันทึก (Save)", ButtonBar.ButtonData.OK_DONE);
+        dialog.getDialogPane().getButtonTypes().setAll(btnSaveType, ButtonType.CANCEL);
+
+        Button btnDialogSave = (Button) dialog.getDialogPane().lookupButton(btnSaveType);
+        if (btnDialogSave != null) {
+            btnDialogSave.getStyleClass().add("btn-primary");
+            btnDialogSave.setDefaultButton(true);
+        }
+
+        dialog.setResultConverter(dialogButton -> {
+            if (dialogButton == btnSaveType) {
+                EnvironmentProfile profile = profiles.getValue();
+                if (profile != null) {
+                    saveCurrentFormToProfile.accept(profile);
+                    currentProject.setActiveEnvironment(profile.getName());
+                    currentProject.setBaseUrl(profile.getBaseUrl());
+                    updateEnvironmentButtonText();
+                    try {
+                        ProjectStorage.saveSystemProject(currentProject);
+                    } catch (Exception ignored) {}
+                }
+            }
+            return dialogButton;
+        });
+
+        dialog.showAndWait();
+    }
+
+    private void updateEnvironmentButtonText() {
+        String active = currentProject != null ? currentProject.getActiveEnvironment() : null;
+        EnvironmentProfile profile = findEnvironment(active);
+        String baseUrl = profile != null && profile.getBaseUrl() != null && !profile.getBaseUrl().isBlank()
+                ? profile.getBaseUrl().trim()
+                : (currentProject != null && currentProject.getBaseUrl() != null ? currentProject.getBaseUrl().trim() : "");
+        String envName = profile != null ? profile.getName() : (active != null ? active : "Default");
+
+        if (btnEnvironment != null) {
+            if (active != null && !active.isBlank()) {
+                if (!baseUrl.isEmpty()) {
+                    btnEnvironment.setText("⚙ " + active + " (" + baseUrl + ")");
+                } else {
+                    btnEnvironment.setText("⚙ " + active);
+                }
+            } else {
+                btnEnvironment.setText("⚙ Environments");
+            }
+        }
+
+        if (lblBaseUrlBadge != null) {
+            if (!baseUrl.isEmpty()) {
+                lblBaseUrlBadge.setText("🌐 " + baseUrl);
+                lblBaseUrlBadge.setTooltip(new Tooltip("Active Base URL (" + envName + ")\nสามารถระบุเป็น Path เช่น /api/... ได้\nคลิกเพื่อเปลี่ยน Environment / Base URL"));
+            } else {
+                lblBaseUrlBadge.setText("🌐 (No Base URL)");
+                lblBaseUrlBadge.setTooltip(new Tooltip("ยังไม่ได้กำหนด Base URL\nคลิกเพื่อตั้งค่าใน Environment"));
             }
         }
     }
