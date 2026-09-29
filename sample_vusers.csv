@@ -1,0 +1,11 @@
+username,password,role,userId
+john_doe,SecretPass123,ADMIN,1001
+jane_smith,Pass4567!,USER,1002
+bob_tester,TestKey999,USER,1003
+alice_ops,DevOps2024,OPERATOR,1004
+load_bot01,BotSecret#1,BOT,1005
+load_bot02,BotSecret#2,BOT,1006
+load_bot03,BotSecret#3,BOT,1007
+load_bot04,BotSecret#4,BOT,1008
+load_bot05,BotSecret#5,BOT,1009
+load_bot06,BotSecret#6,BOT,1010
