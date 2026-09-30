@@ -6,6 +6,8 @@ import java.util.List;
 
 public class StepSummaryStat {
     private final String stepName;
+    private String method = "";
+    private String url = "";
     private long count = 0;
     private long failCount = 0;
     private long totalResponseTime = 0;
@@ -25,6 +27,12 @@ public class StepSummaryStat {
         if (!record.isSuccess()) {
             failCount++;
         }
+        if (this.method.isEmpty() && record.getMethod() != null) {
+            this.method = record.getMethod();
+        }
+        if (this.url.isEmpty() && record.getUrl() != null) {
+            this.url = record.getUrl();
+        }
         long rt = record.getResponseTimeMs();
         totalResponseTime += rt;
         minResponseTime = Math.min(minResponseTime, rt);
@@ -42,6 +50,18 @@ public class StepSummaryStat {
 
     public String getStepName() {
         return stepName;
+    }
+
+    public String getMethod() {
+        return method;
+    }
+
+    public String getUrl() {
+        return url;
+    }
+
+    public synchronized long getTotalBytes() {
+        return totalBytes;
     }
 
     public synchronized long getCount() {

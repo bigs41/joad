@@ -41,8 +41,10 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Collections;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -233,7 +235,8 @@ public class JMeterEngineManager {
         }
 
         // 6. Real-time Live Listener
-        LiveSampleListener liveListener = new LiveSampleListener(metricsCollector, vuser.getThreadCount());
+        Map<String, Long> stepMaxResponseTimes = new ConcurrentHashMap<>();
+        LiveSampleListener liveListener = new LiveSampleListener(metricsCollector, vuser.getThreadCount(), stepMaxResponseTimes);
         threadGroupTree.add(liveListener);
 
         // 7. Test Modules and Test Cases (EchoAPI structure)
@@ -249,7 +252,8 @@ public class JMeterEngineManager {
                     addStepToTree(threadGroupTree,
                             activeEnvironment != null ? activeEnvironment.getBaseUrl() : project.getBaseUrl(),
                             activeEnvironment != null,
-                            module.getName(), testCase.getName(), step);
+                            module.getName(), testCase.getName(), step,
+                            stepMaxResponseTimes);
                 }
             }
         }
@@ -258,7 +262,8 @@ public class JMeterEngineManager {
     }
 
     private void addStepToTree(ListedHashTree parentTree, String defaultBaseUrl, boolean useEnvironmentBase,
-                               String moduleName, String caseName, TestStep step) {
+                               String moduleName, String caseName, TestStep step,
+                               Map<String, Long> stepMaxResponseTimes) {
         HttpRequestConfig req = step.getRequest();
         HTTPSamplerProxy sampler = new HTTPSamplerProxy();
         
@@ -401,10 +406,9 @@ public class JMeterEngineManager {
                 } else if (assertion.getType() == StepAssertion.Type.RESPONSE_TIME_LT) {
                     try {
                         long maxMs = Long.parseLong(assertion.getExpectedValue());
-                        DurationAssertion da = new DurationAssertion();
-                        da.setName("Max Response Time < " + maxMs + "ms");
-                        da.setAllowedDuration(maxMs);
-                        samplerTree.add(da);
+                        if (stepMaxResponseTimes != null) {
+                            stepMaxResponseTimes.put(stepFullName, maxMs);
+                        }
                     } catch (NumberFormatException ignored) {}
                 }
             }
@@ -586,10 +590,16 @@ public class JMeterEngineManager {
     public static class LiveSampleListener extends ResultCollector implements SampleListener, TestStateListener {
         private final LiveMetricsCollector collector;
         private final int totalConfiguredThreads;
+        private final Map<String, Long> stepMaxResponseTimes;
 
         public LiveSampleListener(LiveMetricsCollector collector, int totalConfiguredThreads) {
+            this(collector, totalConfiguredThreads, Collections.emptyMap());
+        }
+
+        public LiveSampleListener(LiveMetricsCollector collector, int totalConfiguredThreads, Map<String, Long> stepMaxResponseTimes) {
             this.collector = collector;
             this.totalConfiguredThreads = totalConfiguredThreads;
+            this.stepMaxResponseTimes = stepMaxResponseTimes != null ? stepMaxResponseTimes : Collections.emptyMap();
         }
 
         @Override
@@ -604,21 +614,74 @@ public class JMeterEngineManager {
                 method = httpResult.getHTTPMethod() != null ? httpResult.getHTTPMethod() : "HTTP";
             }
 
+            String responseCode = result.getResponseCode() != null ? result.getResponseCode() : "0";
+            boolean isHttp200Ok = "200".equals(responseCode) || (responseCode.startsWith("2") && responseCode.length() == 3);
+
+            boolean success = result.isSuccessful();
+            if (isHttp200Ok && !success) {
+                // If HTTP returned 200 OK (or 2xx), treat status as PASS unless a non-duration assertion failed
+                boolean hasNonDurationFailure = false;
+                org.apache.jmeter.assertions.AssertionResult[] assertions = result.getAssertionResults();
+                if (assertions != null) {
+                    for (org.apache.jmeter.assertions.AssertionResult ar : assertions) {
+                        if (ar.isFailure() || ar.isError()) {
+                            String name = ar.getName() != null ? ar.getName().toLowerCase() : "";
+                            String msg = ar.getFailureMessage() != null ? ar.getFailureMessage().toLowerCase() : "";
+                            if (!name.contains("duration") && !name.contains("response time")
+                                    && !msg.contains("lasted too long") && !msg.contains("duration")) {
+                                hasNonDurationFailure = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!hasNonDurationFailure) {
+                    success = true;
+                }
+            }
+
+            // Check response time status against threshold (default 3000ms or step's configured threshold)
+            long threshold = stepMaxResponseTimes.getOrDefault(result.getSampleLabel(), 3000L);
+            boolean isResTimePass = result.getTime() <= threshold;
+            String resTimeStatus = isResTimePass ? "PASS" : "FAIL (> " + threshold + "ms)";
+
+            String message = result.getResponseMessage() != null ? result.getResponseMessage() : "";
+            if (!success) {
+                org.apache.jmeter.assertions.AssertionResult[] assertions = result.getAssertionResults();
+                if (assertions != null && assertions.length > 0) {
+                    for (org.apache.jmeter.assertions.AssertionResult ar : assertions) {
+                        if (ar.isFailure() || ar.isError()) {
+                            String failMsg = ar.getFailureMessage();
+                            if (failMsg != null && !failMsg.trim().isEmpty()) {
+                                message = failMsg.trim();
+                                break;
+                            } else if (ar.getName() != null && !ar.getName().trim().isEmpty()) {
+                                message = "Assertion failed: " + ar.getName().trim();
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if (message.isEmpty() || message.equalsIgnoreCase("OK")) {
+                message = "OK";
+            }
+
             SampleResultRecord record = new SampleResultRecord(
                     result.getTimeStamp(),
                     result.getSampleLabel(),
                     method,
                     result.getUrlAsString() != null ? result.getUrlAsString() : "",
-                    result.getResponseCode() != null ? result.getResponseCode() : "0",
-                    result.isSuccessful(),
+                    responseCode,
+                    success,
                     result.getTime(),
                     result.getBytesAsLong(),
-                    result.getResponseMessage() != null ? result.getResponseMessage() : "",
+                    message,
                     result.getThreadName() != null ? result.getThreadName() : "",
                     result.getRequestHeaders(),
                     result.getSamplerData(),
                     result.getResponseHeaders(),
-                    result.getResponseDataAsString()
+                    result.getResponseDataAsString(),
+                    resTimeStatus
             );
 
             collector.addSample(record);

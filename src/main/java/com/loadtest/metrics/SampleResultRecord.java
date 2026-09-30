@@ -22,6 +22,7 @@ public class SampleResultRecord {
     private final String requestBody;
     private final String responseHeaders;
     private final String responseBody;
+    private final String resTimeStatus;
 
     public SampleResultRecord(long timestamp, String sampleLabel, String method, String url,
                               String responseCode, boolean success, long responseTimeMs,
@@ -35,6 +36,17 @@ public class SampleResultRecord {
                               long bytes, String message, String threadName,
                               String requestHeaders, String requestBody,
                               String responseHeaders, String responseBody) {
+        this(timestamp, sampleLabel, method, url, responseCode, success, responseTimeMs,
+                bytes, message, threadName, requestHeaders, requestBody, responseHeaders, responseBody,
+                (responseTimeMs <= 3000 ? "PASS" : "FAIL (> 3000ms)"));
+    }
+
+    public SampleResultRecord(long timestamp, String sampleLabel, String method, String url,
+                              String responseCode, boolean success, long responseTimeMs,
+                              long bytes, String message, String threadName,
+                              String requestHeaders, String requestBody,
+                              String responseHeaders, String responseBody,
+                              String resTimeStatus) {
         this.timestamp = timestamp;
         this.sampleLabel = sampleLabel;
         this.method = method;
@@ -49,6 +61,7 @@ public class SampleResultRecord {
         this.requestBody = requestBody != null ? requestBody : "";
         this.responseHeaders = responseHeaders != null ? responseHeaders : "";
         this.responseBody = responseBody != null ? responseBody : "";
+        this.resTimeStatus = resTimeStatus != null ? resTimeStatus : (responseTimeMs <= 3000 ? "PASS" : "FAIL (> 3000ms)");
     }
 
     public long getTimestamp() {
@@ -99,4 +112,23 @@ public class SampleResultRecord {
     public String getRequestBody() { return requestBody; }
     public String getResponseHeaders() { return responseHeaders; }
     public String getResponseBody() { return responseBody; }
+    public String getResTimeStatus() {
+        return resTimeStatus != null ? resTimeStatus : (responseTimeMs <= 3000 ? "PASS" : "FAIL (> 3000ms)");
+    }
+
+    public double getDownloadSpeedBps() {
+        return responseTimeMs > 0 ? (bytes * 1000.0) / responseTimeMs : 0.0;
+    }
+
+    public String getFormattedDownloadSpeed() {
+        if (bytes <= 0 || responseTimeMs <= 0) return "0.00 KB/s";
+        double bps = (bytes * 1000.0) / responseTimeMs;
+        if (bps < 1024) {
+            return String.format("%.1f B/s", bps);
+        } else if (bps < 1024 * 1024) {
+            return String.format("%.2f KB/s", bps / 1024.0);
+        } else {
+            return String.format("%.2f MB/s", bps / (1024.0 * 1024.0));
+        }
+    }
 }

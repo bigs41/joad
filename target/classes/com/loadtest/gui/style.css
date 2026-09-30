@@ -210,30 +210,30 @@
     -fx-text-fill: #94a3b8;
 }
 
-/* KPI Metric Cards */
+/* KPI Metric Cards (Compact to match progress box) */
 .kpi-card {
     -fx-background-color: linear-gradient(to bottom right, #1d2232, #171a26);
     -fx-border-color: #2a3349;
     -fx-border-radius: 8;
     -fx-background-radius: 8;
-    -fx-padding: 12 16 12 16;
+    -fx-padding: 5 12 5 12;
     -fx-alignment: CENTER_LEFT;
 }
 
 .kpi-title {
-    -fx-font-size: 11px;
+    -fx-font-size: 10px;
     -fx-text-fill: #94a3b8;
     -fx-font-weight: bold;
 }
 
 .kpi-value {
-    -fx-font-size: 22px;
+    -fx-font-size: 16px;
     -fx-font-weight: bold;
     -fx-text-fill: #f8fafc;
 }
 
 .kpi-unit {
-    -fx-font-size: 11px;
+    -fx-font-size: 10px;
     -fx-text-fill: #64748b;
 }
 
@@ -377,3 +377,80 @@
 .scroll-bar *.track {
     -fx-background-color: transparent;
 }
+
+/* Progress Bar */
+.progress-bar {
+    -fx-indeterminate-bar-length: 60;
+    -fx-indeterminate-bar-max-animation-time: 2;
+}
+.progress-bar > .track {
+    -fx-background-color: #0f172a;
+    -fx-background-radius: 6px;
+    -fx-border-color: #334155;
+    -fx-border-radius: 6px;
+}
+.progress-bar > .bar {
+    -fx-background-color: linear-gradient(to right, #0284c7, #38bdf8);
+    -fx-background-radius: 6px;
+    -fx-padding: 5px;
+}
+
+/* Performance Graph (Multi-Metric unified chart matching k6 / Grafana) */
+.perf-graph-card {
+    -fx-background-color: #181c28;
+    -fx-border-color: #283044;
+    -fx-border-radius: 8px;
+    -fx-background-radius: 8px;
+    -fx-padding: 8px 12px;
+}
+.perf-chart .chart-plot-background {
+    -fx-background-color: #141722;
+}
+.perf-chart .default-color0.chart-series-line {
+    -fx-stroke: #94a3b8;
+    -fx-stroke-width: 2.2px;
+}
+.perf-chart .default-color1.chart-series-line {
+    -fx-stroke: #06b6d4;
+    -fx-stroke-width: 2.2px;
+}
+.perf-chart .default-color2.chart-series-line {
+    -fx-stroke: #3b82f6;
+    -fx-stroke-width: 2.2px;
+}
+.perf-chart .default-color3.chart-series-line {
+    -fx-stroke: #a855f7;
+    -fx-stroke-width: 2.2px;
+}
+
+/* Log Tab Pane */
+.log-tab-pane .tab-header-area {
+    -fx-padding: 0 0 2 0;
+}
+.log-tab-pane .tab-header-background {
+    -fx-background-color: transparent;
+}
+.log-tab-pane .tab {
+    -fx-background-color: #161b26;
+    -fx-background-radius: 6 6 0 0;
+    -fx-border-color: #2a3349;
+    -fx-border-width: 1 1 0 1;
+    -fx-border-radius: 6 6 0 0;
+    -fx-padding: 5 14 5 14;
+}
+.log-tab-pane .tab:selected {
+    -fx-background-color: #222b3d;
+    -fx-border-color: #38bdf8 #38bdf8 transparent #38bdf8;
+    -fx-border-width: 2 1 0 1;
+}
+.log-tab-pane .tab .tab-label {
+    -fx-text-fill: #94a3b8;
+    -fx-font-weight: bold;
+    -fx-font-size: 11px;
+}
+.log-tab-pane .tab:selected .tab-label {
+    -fx-text-fill: #38bdf8;
+}
+
+
+

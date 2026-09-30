@@ -23,8 +23,10 @@ public class EchoLoadApp extends Application {
         }
 
         primaryStage.setScene(scene);
+        primaryStage.setMaximized(true);
         primaryStage.setOnCloseRequest(controller::handleCloseRequest);
         primaryStage.show();
+        primaryStage.setMaximized(true);
     }
 
     public static void main(String[] args) {

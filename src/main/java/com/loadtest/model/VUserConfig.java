@@ -9,6 +9,7 @@ public class VUserConfig {
     private int loopCount = 1;
     private boolean durationBased = false;
     private int durationSeconds = 60;
+    private String testMode = "0 Custom";
 
     // CSV Data Set Configuration
     private boolean useCsvData = false;
@@ -60,6 +61,14 @@ public class VUserConfig {
 
     public void setDurationSeconds(int durationSeconds) {
         this.durationSeconds = Math.max(1, durationSeconds);
+    }
+
+    public String getTestMode() {
+        return testMode != null ? testMode : "0 Custom";
+    }
+
+    public void setTestMode(String testMode) {
+        this.testMode = testMode;
     }
 
     public boolean isUseCsvData() {
