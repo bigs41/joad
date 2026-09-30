@@ -27,6 +27,7 @@ import org.apache.jmeter.samplers.SampleResult;
 import org.apache.jmeter.testelement.TestElement;
 import org.apache.jmeter.testelement.TestPlan;
 import org.apache.jmeter.testelement.TestStateListener;
+import org.apache.jmeter.save.SaveService;
 import org.apache.jmeter.threads.ThreadGroup;
 import org.apache.jmeter.timers.ConstantTimer;
 import org.apache.jmeter.util.JMeterUtils;
@@ -35,9 +36,14 @@ import org.apache.jorphan.collections.ListedHashTree;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.FileWriter;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -47,6 +53,8 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 public class JMeterEngineManager {
     private static final Logger log = LoggerFactory.getLogger(JMeterEngineManager.class);
@@ -87,6 +95,11 @@ public class JMeterEngineManager {
             JMeterUtils.setJMeterHome(runtimeHome.toAbsolutePath().toString());
             JMeterUtils.loadJMeterProperties(propsFile.toAbsolutePath().toString());
             JMeterUtils.initLocale();
+            try {
+                SaveService.loadProperties();
+            } catch (Throwable t) {
+                log.warn("Could not load SaveService properties: {}", t.getMessage());
+            }
             initialized.set(true);
             log.info("Apache JMeter embedded engine initialized at {}", runtimeHome);
         } catch (Exception e) {
@@ -158,7 +171,11 @@ public class JMeterEngineManager {
         return isRunning.get();
     }
 
-    private ListedHashTree buildTestPlanTree(Project project, LiveMetricsCollector metricsCollector) {
+    public ListedHashTree buildTestPlanTree(Project project, LiveMetricsCollector metricsCollector) {
+        return buildTestPlanTree(project, metricsCollector, false);
+    }
+
+    public ListedHashTree buildTestPlanTree(Project project, LiveMetricsCollector metricsCollector, boolean isExport) {
         ListedHashTree rootTree = new ListedHashTree();
 
         // 1. TestPlan
@@ -223,7 +240,15 @@ public class JMeterEngineManager {
         if (vuser.isUseCsvData() && vuser.getCsvFilePath() != null && !vuser.getCsvFilePath().trim().isEmpty()) {
             CSVDataSet csvDataSet = new CSVDataSet();
             csvDataSet.setName("CSV Data Set (VUser Data)");
-            csvDataSet.setProperty("filename", vuser.getCsvFilePath().trim());
+            String csvFilename = vuser.getCsvFilePath().trim();
+            if (isExport) {
+                try {
+                    csvFilename = Paths.get(csvFilename).getFileName().toString();
+                } catch (Exception ignored) {
+                    csvFilename = "vusers.csv";
+                }
+            }
+            csvDataSet.setProperty("filename", csvFilename);
             csvDataSet.setProperty("variableNames", vuser.getCsvVariableNames() != null ? vuser.getCsvVariableNames().trim() : "");
             csvDataSet.setProperty("delimiter", vuser.getCsvDelimiter());
             csvDataSet.setProperty("quotedData", false);
@@ -234,10 +259,46 @@ public class JMeterEngineManager {
             threadGroupTree.add(csvDataSet);
         }
 
-        // 6. Real-time Live Listener
+        // Path Sanitizer: Only strips quotes from HTTP request path; does not touch vars, body, headers or query
+        JSR223PreProcessor pathSanitizer = new JSR223PreProcessor();
+        pathSanitizer.setName("Path Sanitizer");
+        pathSanitizer.setProperty("scriptLanguage", "groovy");
+        pathSanitizer.setProperty("cacheKey", "true");
+        pathSanitizer.setProperty("script",
+                "if (sampler instanceof org.apache.jmeter.protocol.http.sampler.HTTPSamplerBase) {\n" +
+                "    String p = sampler.getPath();\n" +
+                "    if (p != null) {\n" +
+                "        int splitIdx = p.indexOf('?');\n" +
+                "        int hashIdx = p.indexOf('#');\n" +
+                "        if (splitIdx == -1 || (hashIdx != -1 && hashIdx < splitIdx)) splitIdx = hashIdx;\n" +
+                "        String pathPart = splitIdx != -1 ? p.substring(0, splitIdx) : p;\n" +
+                "        String queryPart = splitIdx != -1 ? p.substring(splitIdx) : \"\";\n" +
+                "        pathPart = pathPart.replaceAll('\\\\$\\\\{([a-zA-Z0-9_.-]+)\\\\}') { match, varName ->\n" +
+                "            String val = vars.get(varName);\n" +
+                "            if (val != null) return val.replace('\"', '').replace('%22', '');\n" +
+                "            return match;\n" +
+                "        };\n" +
+                "        pathPart = pathPart.replace('\"', '').replace('%22', '');\n" +
+                "        sampler.setPath(pathPart + queryPart);\n" +
+                "    }\n" +
+                "}");
+        threadGroupTree.add(pathSanitizer);
+
+        // 6. Listeners
         Map<String, Long> stepMaxResponseTimes = new ConcurrentHashMap<>();
-        LiveSampleListener liveListener = new LiveSampleListener(metricsCollector, vuser.getThreadCount(), stepMaxResponseTimes);
-        threadGroupTree.add(liveListener);
+        if (metricsCollector != null) {
+            LiveSampleListener liveListener = new LiveSampleListener(metricsCollector, vuser.getThreadCount(), stepMaxResponseTimes);
+            threadGroupTree.add(liveListener);
+        }
+        if (isExport) {
+            ResultCollector summaryReport = new ResultCollector();
+            summaryReport.setName("Summary Report");
+            testPlanTree.add(summaryReport);
+
+            ResultCollector viewResults = new ResultCollector();
+            viewResults.setName("View Results Tree");
+            testPlanTree.add(viewResults);
+        }
 
         // 7. Test Modules and Test Cases (EchoAPI structure)
         for (TestModule module : project.getModules()) {
@@ -261,6 +322,179 @@ public class JMeterEngineManager {
         return rootTree;
     }
 
+    public void exportToJmx(Project project, OutputStream out) throws Exception {
+        String xml = JMeterPlanXmlGenerator.generateJmxXml(project);
+        out.write(xml.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public void exportProjectToZip(Project project, File targetZipFile) throws Exception {
+        ensureInitialized();
+        String safeName = project.getName() == null || project.getName().trim().isEmpty()
+                ? "test_plan"
+                : project.getName().replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+        if (safeName.isEmpty()) safeName = "test_plan";
+
+        String jmxFileName = safeName + ".jmx";
+        String jsonFileName = safeName + ".json";
+
+        ByteArrayOutputStream jmxBaos = new ByteArrayOutputStream();
+        exportToJmx(project, jmxBaos);
+        byte[] jmxBytes = jmxBaos.toByteArray();
+
+        byte[] jsonBytes = com.loadtest.util.ProjectStorage.toJsonBytes(project);
+
+        // Check CSV
+        VUserConfig vuser = project.getVuserConfig();
+        String csvFileName = null;
+        byte[] csvBytes = null;
+        if (vuser != null && vuser.isUseCsvData() && vuser.getCsvFilePath() != null && !vuser.getCsvFilePath().trim().isEmpty()) {
+            File sourceCsv = new File(vuser.getCsvFilePath().trim());
+            if (sourceCsv.exists() && sourceCsv.isFile()) {
+                csvFileName = sourceCsv.getName();
+                csvBytes = Files.readAllBytes(sourceCsv.toPath());
+            }
+        }
+
+        // Scripts & Readme
+        String runBatContent = buildRunBatContent(jmxFileName);
+        String runShContent = buildRunShContent(jmxFileName);
+        String readmeContent = buildReadmeContent(project, jmxFileName, csvFileName);
+
+        File parent = targetZipFile.getParentFile();
+        if (parent != null) Files.createDirectories(parent.toPath());
+
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(targetZipFile), StandardCharsets.UTF_8)) {
+            // 1. JMX Test Plan
+            addZipEntry(zos, jmxFileName, jmxBytes);
+
+            // 2. CSV Data (if any)
+            if (csvBytes != null && csvFileName != null) {
+                addZipEntry(zos, csvFileName, csvBytes);
+            }
+
+            // 3. run.bat
+            addZipEntry(zos, "run.bat", runBatContent.getBytes(StandardCharsets.UTF_8));
+
+            // 4. run.sh
+            addZipEntry(zos, "run.sh", runShContent.getBytes(StandardCharsets.UTF_8));
+
+            // 5. README.md
+            addZipEntry(zos, "README.md", readmeContent.getBytes(StandardCharsets.UTF_8));
+
+            // 6. Project JSON backup
+            if (jsonBytes != null) {
+                addZipEntry(zos, jsonFileName, jsonBytes);
+            }
+        }
+    }
+
+    private void addZipEntry(ZipOutputStream zos, String entryName, byte[] data) throws IOException {
+        ZipEntry entry = new ZipEntry(entryName);
+        zos.putNextEntry(entry);
+        zos.write(data);
+        zos.closeEntry();
+    }
+
+    private String buildRunBatContent(String jmxFileName) {
+        return "@echo off\r\n" +
+                "chcp 65001 >nul\r\n" +
+                "setlocal\r\n" +
+                "echo ===============================================================================\r\n" +
+                "echo                EchoLoad - Apache JMeter CLI Runner\r\n" +
+                "echo ===============================================================================\r\n" +
+                "echo.\r\n" +
+                "set JMX_FILE=%~dp0" + jmxFileName + "\r\n" +
+                "set REPORT_DIR=%~dp0report\r\n" +
+                "set RESULTS_JTL=%REPORT_DIR%\\results.jtl\r\n" +
+                "set HTML_DIR=%REPORT_DIR%\\html-report\r\n" +
+                "\r\n" +
+                "if not exist \"%REPORT_DIR%\" mkdir \"%REPORT_DIR%\"\r\n" +
+                "\r\n" +
+                "echo [1/3] Checking JMeter CLI command...\r\n" +
+                "where jmeter >nul 2>nul\r\n" +
+                "if %ERRORLEVEL% neq 0 (\r\n" +
+                "    echo [ERROR] 'jmeter' command not found in PATH!\r\n" +
+                "    echo Please make sure Apache JMeter is installed and its 'bin' directory is added to PATH.\r\n" +
+                "    echo Example: set PATH=C:\\apache-jmeter-5.6.3\\bin;%%PATH%%\r\n" +
+                "    echo.\r\n" +
+                "    pause\r\n" +
+                "    exit /b 1\r\n" +
+                ")\r\n" +
+                "\r\n" +
+                "echo [2/3] Running Load Test from: " + jmxFileName + "\r\n" +
+                "echo Output JTL: %RESULTS_JTL%\r\n" +
+                "echo Output HTML Report: %HTML_DIR%\r\n" +
+                "echo.\r\n" +
+                "jmeter -n -t \"%JMX_FILE%\" -l \"%RESULTS_JTL%\" -e -o \"%HTML_DIR%\"\r\n" +
+                "\r\n" +
+                "echo.\r\n" +
+                "echo ===============================================================================\r\n" +
+                "echo [3/3] Load Test Completed!\r\n" +
+                "echo HTML Report generated at: %HTML_DIR%\\index.html\r\n" +
+                "echo ===============================================================================\r\n" +
+                "echo.\r\n" +
+                "pause\r\n";
+    }
+
+    private String buildRunShContent(String jmxFileName) {
+        return "#!/usr/bin/env bash\n" +
+                "set -e\n" +
+                "DIR=\"$( cd \"$( dirname \"${BASH_SOURCE[0]}\" )\" >/dev/null 2>&1 && pwd )\"\n" +
+                "JMX_FILE=\"$DIR/" + jmxFileName + "\"\n" +
+                "REPORT_DIR=\"$DIR/report\"\n" +
+                "RESULTS_JTL=\"$REPORT_DIR/results.jtl\"\n" +
+                "HTML_DIR=\"$REPORT_DIR/html-report\"\n" +
+                "\n" +
+                "mkdir -p \"$REPORT_DIR\"\n" +
+                "\n" +
+                "echo \"===============================================================================\"\n" +
+                "echo \"               EchoLoad - Apache JMeter CLI Runner\"\n" +
+                "echo \"===============================================================================\"\n" +
+                "echo \"Target JMX: $JMX_FILE\"\n" +
+                "echo \"\"\n" +
+                "if ! command -v jmeter &> /dev/null; then\n" +
+                "    echo \"[ERROR] 'jmeter' command not found in PATH!\"\n" +
+                "    echo \"Please install Apache JMeter and add its bin folder to PATH.\"\n" +
+                "    exit 1\n" +
+                "fi\n" +
+                "\n" +
+                "jmeter -n -t \"$JMX_FILE\" -l \"$RESULTS_JTL\" -e -o \"$HTML_DIR\"\n" +
+                "\n" +
+                "echo \"\"\n" +
+                "echo \"===============================================================================\"\n" +
+                "echo \"Load Test Completed!\"\n" +
+                "echo \"HTML Report generated at: $HTML_DIR/index.html\"\n" +
+                "echo \"===============================================================================\"\n";
+    }
+
+    private String buildReadmeContent(Project project, String jmxFileName, String csvFileName) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("# ").append(project.getName()).append(" - JMeter Load Test Bundle\n\n");
+        sb.append("This standalone JMeter test suite was exported from **EchoLoad**.\n\n");
+        sb.append("## Files Included:\n");
+        sb.append("- `").append(jmxFileName).append("`: Official Apache JMeter Test Plan XML.\n");
+        if (csvFileName != null) {
+            sb.append("- `").append(csvFileName).append("`: Virtual User dataset (CSV) used by CSV Data Set Config.\n");
+        }
+        sb.append("- `run.bat`: One-click runner for Windows (CLI non-GUI + HTML dashboard report).\n");
+        sb.append("- `run.sh`: One-click runner for Linux / macOS.\n");
+        sb.append("- `").append(project.getName().replaceAll("[\\\\/:*?\"<>|]", "_")).append(".json`: EchoLoad project configuration file.\n\n");
+        sb.append("## How to Run:\n\n");
+        sb.append("### 1. One-Click Execution (CLI Non-GUI Mode)\n");
+        sb.append("- **Windows**: Double-click `run.bat` or execute in Command Prompt.\n");
+        sb.append("- **Linux/macOS**: Run `chmod +x run.sh && ./run.sh` in Terminal.\n\n");
+        sb.append("### 2. Run via Apache JMeter GUI\n");
+        sb.append("```bash\n");
+        sb.append("jmeter -t ").append(jmxFileName).append("\n");
+        sb.append("```\n");
+        sb.append("This opens the Test Plan directly in the JMeter GUI with pre-configured View Results Tree and Summary Report listeners.\n\n");
+        sb.append("### 3. Manual Command Line Execution\n");
+        sb.append("```bash\n");
+        sb.append("jmeter -n -t ").append(jmxFileName).append(" -l report/results.jtl -e -o report/html-report\n");
+        sb.append("```\n");
+        return sb.toString();
+    }
+
     private void addStepToTree(ListedHashTree parentTree, String defaultBaseUrl, boolean useEnvironmentBase,
                                String moduleName, String caseName, TestStep step,
                                Map<String, Long> stepMaxResponseTimes) {
@@ -278,26 +512,12 @@ public class JMeterEngineManager {
 
         // Keep legacy absolute step URLs when no environment profile is configured.
         // Once a profile is selected, its base URL intentionally replaces the origin.
+        String rawTarget = req.getResolvedUrl();
         String targetUrl = useEnvironmentBase
-                ? resolveUrl(req.getUrl(), defaultBaseUrl)
-                : resolveRelativeUrl(req.getUrl(), defaultBaseUrl);
+                ? resolveUrl(rawTarget, defaultBaseUrl)
+                : resolveRelativeUrl(rawTarget, defaultBaseUrl);
 
-        try {
-            URI uri = URI.create(targetUrl);
-            sampler.setProtocol(uri.getScheme() != null ? uri.getScheme() : "https");
-            sampler.setDomain(uri.getHost() != null ? uri.getHost() : "");
-            if (uri.getPort() != -1) {
-                sampler.setPort(uri.getPort());
-            }
-            String rawPath = uri.getRawPath() != null ? uri.getRawPath() : "/";
-            if (uri.getRawQuery() != null) {
-                rawPath += "?" + uri.getRawQuery();
-            }
-            sampler.setPath(rawPath);
-        } catch (Exception e) {
-            // fallback for dynamic variables like https://${host}/path
-            sampler.setPath(targetUrl);
-        }
+        parseAndApplyUrlToSampler(sampler, targetUrl);
 
         sampler.setMethod(req.getMethod().name());
         sampler.setFollowRedirects(true);
@@ -709,4 +929,47 @@ public class JMeterEngineManager {
             collector.updateActiveThreads(0);
         }
     }
+
+    private void parseAndApplyUrlToSampler(HTTPSamplerProxy sampler, String targetUrl) {
+        if (targetUrl == null) targetUrl = "";
+        String s = targetUrl.trim();
+
+        // 1. Protocol
+        String protocol = "http";
+        if (s.toLowerCase().startsWith("https://")) {
+            protocol = "https";
+            s = s.substring(8);
+        } else if (s.toLowerCase().startsWith("http://")) {
+            protocol = "http";
+            s = s.substring(7);
+        }
+        sampler.setProtocol(protocol);
+
+        // 2. Separate host:port from path
+        int slashIdx = s.indexOf('/');
+        String hostPart = slashIdx != -1 ? s.substring(0, slashIdx) : s;
+        String pathPart = slashIdx != -1 ? s.substring(slashIdx) : "/";
+
+        // 3. Domain and Port
+        if (hostPart.contains(":")) {
+            String[] parts = hostPart.split(":", 2);
+            sampler.setDomain(parts[0]);
+            try {
+                sampler.setPort(Integer.parseInt(parts[1]));
+            } catch (Exception ignored) {
+            }
+        } else {
+            sampler.setDomain(hostPart);
+        }
+
+        // 4. Path (preserves JMeter variables like ${employee_id}, removes double quotes)
+        int qIdx = pathPart.indexOf('?');
+        if (qIdx != -1) {
+            pathPart = pathPart.substring(0, qIdx).replace("\"", "").replace("%22", "") + pathPart.substring(qIdx);
+        } else {
+            pathPart = pathPart.replace("\"", "").replace("%22", "");
+        }
+        sampler.setPath(pathPart.isEmpty() ? "/" : pathPart);
+    }
+
 }

@@ -454,3 +454,109 @@
 
 
 
+
+/* Summary Report Charts Card */
+.summary-chart-card {
+    -fx-background-color: #171b26;
+    -fx-background-radius: 8px;
+    -fx-border-color: #272e3f;
+    -fx-border-radius: 8px;
+    -fx-border-width: 1px;
+    -fx-padding: 12px 14px;
+}
+
+.summary-chart .chart-plot-background {
+    -fx-background-color: #12151e;
+}
+.summary-chart .chart-vertical-grid-lines,
+.summary-chart .chart-horizontal-grid-lines {
+    -fx-stroke: #222838;
+    -fx-stroke-dash-array: 2 4;
+}
+.summary-chart .axis {
+    -fx-tick-label-fill: #94a3b8;
+    -fx-tick-length: 4px;
+}
+.summary-chart .axis-label {
+    -fx-text-fill: #cbd5e1;
+    -fx-font-weight: bold;
+    -fx-font-size: 11px;
+}
+.summary-chart .chart-legend {
+    -fx-background-color: #161a24;
+    -fx-border-color: #262c3e;
+    -fx-border-radius: 4px;
+    -fx-background-radius: 4px;
+    -fx-padding: 4px 10px;
+}
+.summary-chart .chart-legend-item {
+    -fx-text-fill: #cbd5e1;
+    -fx-font-size: 11px;
+}
+
+/* Summary Report Chart Filter Bar & Controls */
+.chart-filter-bar {
+    -fx-background-color: #141824;
+    -fx-border-color: #232a3d;
+    -fx-border-radius: 6px;
+    -fx-background-radius: 6px;
+    -fx-padding: 6px 10px;
+}
+.chart-checkbox-scroll {
+    -fx-background-color: #0f131d;
+    -fx-background: #0f131d;
+    -fx-border-color: #1f2538;
+    -fx-border-radius: 4px;
+    -fx-background-radius: 4px;
+    -fx-padding: 4px 6px;
+}
+.chart-filter-checkbox {
+    -fx-text-fill: #cbd5e1;
+    -fx-font-size: 11px;
+}
+.chart-filter-checkbox:hover {
+    -fx-text-fill: #38bdf8;
+}
+
+/* MenuButton & Dropdown Menus */
+.menu-button.btn-secondary {
+    -fx-background-color: #232838;
+    -fx-text-fill: #e5e7eb;
+    -fx-border-color: #374151;
+    -fx-border-radius: 6;
+    -fx-background-radius: 6;
+    -fx-padding: 6 12 6 12;
+    -fx-cursor: hand;
+}
+.menu-button.btn-secondary:hover {
+    -fx-background-color: #32394e;
+    -fx-border-color: #4b5563;
+}
+.menu-button.btn-secondary > .label {
+    -fx-text-fill: #e5e7eb;
+}
+.menu-button.btn-secondary > .arrow-button > .arrow {
+    -fx-background-color: #94a3b8;
+}
+.context-menu {
+    -fx-background-color: #1a2030;
+    -fx-border-color: #334155;
+    -fx-border-radius: 6;
+    -fx-background-radius: 6;
+    -fx-padding: 4;
+}
+.menu-item {
+    -fx-padding: 6 12 6 12;
+    -fx-background-radius: 4;
+    -fx-cursor: hand;
+}
+.menu-item > .label {
+    -fx-text-fill: #e2e8f0;
+    -fx-font-size: 12px;
+}
+.menu-item:hover, .menu-item:focused {
+    -fx-background-color: #2a344d;
+}
+.menu-item:hover > .label, .menu-item:focused > .label {
+    -fx-text-fill: #38bdf8;
+}

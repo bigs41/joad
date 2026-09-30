@@ -105,11 +105,32 @@ public class StepSummaryStat {
         return sorted.get(index);
     }
 
+    public synchronized long getMedian() {
+        return getPercentile(50.0);
+    }
+
     public synchronized long getP90() {
         return getPercentile(90.0);
     }
 
     public synchronized long getP95() {
         return getPercentile(95.0);
+    }
+
+    public synchronized long getP99() {
+        return getPercentile(99.0);
+    }
+
+    public synchronized double getReceivedKBytesPerSec() {
+        long duration = lastTimestamp - firstTimestamp;
+        if (duration <= 0 || totalBytes == 0) return 0.0;
+        return ((double) totalBytes / 1024.0) / (duration / 1000.0);
+    }
+
+    public synchronized double getSentKBytesPerSec() {
+        long duration = lastTimestamp - firstTimestamp;
+        if (duration <= 0 || count == 0) return 0.0;
+        // Approximation if request bytes not tracked separately
+        return ((double) (count * 450L) / 1024.0) / (duration / 1000.0);
     }
 }

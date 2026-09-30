@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.loadtest.model.Project;
 import com.loadtest.model.TestCase;
+import com.loadtest.model.VUserConfig;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -16,6 +17,10 @@ public class ProjectStorage {
 
     public static void saveProject(Project project, File file) throws Exception {
         mapper.writeValue(file, project);
+    }
+
+    public static byte[] toJsonBytes(Project project) throws Exception {
+        return mapper.writeValueAsBytes(project);
     }
 
     public static Project loadProject(File file) throws Exception {
@@ -42,9 +47,18 @@ public class ProjectStorage {
 
     public static Project loadSystemProjectOrDefault(Project fallback) {
         try {
-            if (SYSTEM_PROJECT_FILE.isFile()) return loadProject(SYSTEM_PROJECT_FILE);
-        } catch (Exception ignored) {
-            // Start with the sample project if the system save is invalid.
+            if (SYSTEM_PROJECT_FILE.isFile()) {
+                Project loaded = loadProject(SYSTEM_PROJECT_FILE);
+                if (loaded != null) {
+                    if (loaded.getVuserConfig() == null) {
+                        loaded.setVuserConfig(new VUserConfig());
+                    }
+                    return loaded;
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("Could not load system project from " + SYSTEM_PROJECT_FILE.getAbsolutePath() + ": " + e.getMessage());
+            e.printStackTrace();
         }
         return fallback;
     }

@@ -2,6 +2,7 @@ package com.loadtest.metrics;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
@@ -10,6 +11,10 @@ public class LiveMetricsCollector {
     private final Map<String, StepSummaryStat> stepStats = new ConcurrentHashMap<>();
     private final List<Consumer<LiveMetricsSnapshot>> snapshotListeners = new CopyOnWriteArrayList<>();
     private final List<Consumer<SampleResultRecord>> recordListeners = new CopyOnWriteArrayList<>();
+
+    // Timeline buckets (1-second granularity) for charts
+    private final Map<Long, SecondBucket> secondBuckets = new ConcurrentSkipListMap<>();
+    private final List<Long> allLatencies = new CopyOnWriteArrayList<>();
 
     private long startTime = 0;
     private long totalRequests = 0;
@@ -25,6 +30,8 @@ public class LiveMetricsCollector {
         recentRecords.clear();
         stepStats.clear();
         requestTimestamps.clear();
+        secondBuckets.clear();
+        allLatencies.clear();
         startTime = System.currentTimeMillis();
         totalRequests = 0;
         totalErrors = 0;
@@ -48,6 +55,13 @@ public class LiveMetricsCollector {
         }
         totalLatency += record.getResponseTimeMs();
         totalBytes += Math.max(0, record.getBytes());
+
+        // Timeline bucket for charts
+        long sec = record.getTimestamp() / 1000;
+        secondBuckets.computeIfAbsent(sec, SecondBucket::new).addSample(record);
+        if (allLatencies.size() < 100000) {
+            allLatencies.add(record.getResponseTimeMs());
+        }
 
         // Add to sliding window for TPS
         long now = System.currentTimeMillis();
@@ -108,8 +122,24 @@ public class LiveMetricsCollector {
         return recentRecords;
     }
 
+    public long getTotalRequests() {
+        return totalRequests;
+    }
+
+    public long getTotalErrors() {
+        return totalErrors;
+    }
+
     public Collection<StepSummaryStat> getStepSummaries() {
         return stepStats.values();
+    }
+
+    public Map<Long, SecondBucket> getSecondBuckets() {
+        return secondBuckets;
+    }
+
+    public List<Long> getAllLatencies() {
+        return allLatencies;
     }
 
     public void addSnapshotListener(Consumer<LiveMetricsSnapshot> listener) {
@@ -118,6 +148,41 @@ public class LiveMetricsCollector {
 
     public void addRecordListener(Consumer<SampleResultRecord> listener) {
         recordListeners.add(listener);
+    }
+
+    public static class SecondBucket {
+        private final long secondEpoch;
+        private long totalRequests = 0;
+        private long successCount = 0;
+        private long failCount = 0;
+        private long totalLatency = 0;
+        private final Map<String, long[]> stepStats = new ConcurrentHashMap<>(); // step -> [totalLatency, count]
+
+        public SecondBucket(long secondEpoch) {
+            this.secondEpoch = secondEpoch;
+        }
+
+        public synchronized void addSample(SampleResultRecord record) {
+            totalRequests++;
+            if (record.isSuccess()) {
+                successCount++;
+            } else {
+                failCount++;
+            }
+            long ms = record.getResponseTimeMs();
+            totalLatency += ms;
+            stepStats.computeIfAbsent(record.getSampleLabel(), k -> new long[2]);
+            long[] arr = stepStats.get(record.getSampleLabel());
+            arr[0] += ms;
+            arr[1]++;
+        }
+
+        public long getSecondEpoch() { return secondEpoch; }
+        public long getTotalRequests() { return totalRequests; }
+        public long getSuccessCount() { return successCount; }
+        public long getFailCount() { return failCount; }
+        public double getAvgLatency() { return totalRequests == 0 ? 0 : (double) totalLatency / totalRequests; }
+        public Map<String, long[]> getStepStats() { return stepStats; }
     }
 
     public static class LiveMetricsSnapshot {
