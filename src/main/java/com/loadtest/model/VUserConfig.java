@@ -10,6 +10,8 @@ public class VUserConfig {
     private boolean durationBased = false;
     private int durationSeconds = 60;
     private String testMode = "0 Custom";
+    private boolean continueOnError = true;
+    private int intervalMs = 0;
 
     // CSV Data Set Configuration
     private boolean useCsvData = false;
@@ -69,6 +71,22 @@ public class VUserConfig {
 
     public void setTestMode(String testMode) {
         this.testMode = testMode;
+    }
+
+    public boolean isContinueOnError() {
+        return continueOnError;
+    }
+
+    public void setContinueOnError(boolean continueOnError) {
+        this.continueOnError = continueOnError;
+    }
+
+    public int getIntervalMs() {
+        return Math.max(0, intervalMs);
+    }
+
+    public void setIntervalMs(int intervalMs) {
+        this.intervalMs = Math.max(0, intervalMs);
     }
 
     public boolean isUseCsvData() {

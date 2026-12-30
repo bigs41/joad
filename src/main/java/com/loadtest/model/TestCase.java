@@ -12,7 +12,10 @@ public class TestCase {
     private String name = "New Test Case";
     private String description = "";
     private boolean enabled = true;
+    private List<String> tags = new ArrayList<>();
     private List<TestStep> steps = new ArrayList<>();
+    private List<CaseTestDataSet> testDataSets = new ArrayList<>();
+    private CaseRunConfig runConfig = new CaseRunConfig();
 
     public TestCase() {
     }
@@ -27,6 +30,7 @@ public class TestCase {
     }
 
     public String getId() {
+        if (id == null || id.isBlank()) id = UUID.randomUUID().toString();
         return id;
     }
 
@@ -58,16 +62,52 @@ public class TestCase {
         this.enabled = enabled;
     }
 
+    public List<String> getTags() {
+        if (tags == null) tags = new ArrayList<>();
+        return tags;
+    }
+
+    public void setTags(List<String> tags) {
+        this.tags = tags != null ? tags : new ArrayList<>();
+    }
+
     public List<TestStep> getSteps() {
+        if (steps == null) steps = new ArrayList<>();
         return steps;
     }
 
     public void setSteps(List<TestStep> steps) {
-        this.steps = steps;
+        this.steps = steps != null ? steps : new ArrayList<>();
+    }
+
+    public List<CaseTestDataSet> getTestDataSets() {
+        if (testDataSets == null) testDataSets = new ArrayList<>();
+        return testDataSets;
+    }
+
+    public void setTestDataSets(List<CaseTestDataSet> testDataSets) {
+        this.testDataSets = testDataSets != null ? testDataSets : new ArrayList<>();
+    }
+
+    public CaseRunConfig getRunConfig() {
+        if (runConfig == null) runConfig = new CaseRunConfig();
+        return runConfig;
+    }
+
+    public void setRunConfig(CaseRunConfig runConfig) {
+        this.runConfig = runConfig != null ? runConfig : new CaseRunConfig();
+    }
+
+    public CaseTestDataSet findTestDataById(String dataId) {
+        if (dataId == null || dataId.isBlank()) return null;
+        for (CaseTestDataSet ds : getTestDataSets()) {
+            if (dataId.equals(ds.getId())) return ds;
+        }
+        return null;
     }
 
     @Override
     public String toString() {
-        return name + " (" + steps.size() + " steps)";
+        return name;
     }
 }

@@ -17,6 +17,21 @@ public class StepSummaryStat {
     private final List<Long> responseTimes = new ArrayList<>();
     private long firstTimestamp = 0;
     private long lastTimestamp = 0;
+    private JMeterSummaryRow savedSummary;
+
+    public static StepSummaryStat fromSaved(JMeterSummaryRow row, String method, String url, long bytes) {
+        StepSummaryStat stat = new StepSummaryStat(row.getLabel());
+        stat.savedSummary = row;
+        stat.method = method;
+        stat.url = url;
+        stat.count = row.getSamples();
+        stat.failCount = row.getFail();
+        stat.totalResponseTime = Math.round(row.getAverage() * row.getSamples());
+        stat.minResponseTime = row.getMin();
+        stat.maxResponseTime = row.getMax();
+        stat.totalBytes = bytes;
+        return stat;
+    }
 
     public StepSummaryStat(String stepName) {
         this.stepName = stepName;
@@ -77,6 +92,7 @@ public class StepSummaryStat {
     }
 
     public synchronized double getAverageResponseTime() {
+        if (savedSummary != null) return savedSummary.getAverage();
         return count == 0 ? 0.0 : (double) totalResponseTime / count;
     }
 
@@ -89,6 +105,7 @@ public class StepSummaryStat {
     }
 
     public synchronized double getThroughput() {
+        if (savedSummary != null) return savedSummary.getThroughput();
         long duration = lastTimestamp - firstTimestamp;
         if (duration <= 0 || count == 0) {
             return count > 0 ? count : 0.0;
@@ -97,6 +114,12 @@ public class StepSummaryStat {
     }
 
     public synchronized long getPercentile(double percentile) {
+        if (savedSummary != null) {
+            if (percentile >= 99) return Math.round(savedSummary.getP99());
+            if (percentile >= 95) return Math.round(savedSummary.getP95());
+            if (percentile >= 90) return Math.round(savedSummary.getP90());
+            return Math.round(savedSummary.getMedian());
+        }
         if (responseTimes.isEmpty()) return 0;
         List<Long> sorted = new ArrayList<>(responseTimes);
         Collections.sort(sorted);
@@ -122,12 +145,14 @@ public class StepSummaryStat {
     }
 
     public synchronized double getReceivedKBytesPerSec() {
+        if (savedSummary != null) return savedSummary.getReceivedKBps();
         long duration = lastTimestamp - firstTimestamp;
         if (duration <= 0 || totalBytes == 0) return 0.0;
         return ((double) totalBytes / 1024.0) / (duration / 1000.0);
     }
 
     public synchronized double getSentKBytesPerSec() {
+        if (savedSummary != null) return savedSummary.getSentKBps();
         long duration = lastTimestamp - firstTimestamp;
         if (duration <= 0 || count == 0) return 0.0;
         // Approximation if request bytes not tracked separately

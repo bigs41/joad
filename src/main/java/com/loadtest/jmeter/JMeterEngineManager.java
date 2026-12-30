@@ -10,21 +10,24 @@ import org.apache.jmeter.config.Argument;
 import org.apache.jmeter.config.CSVDataSet;
 import org.apache.jmeter.control.LoopController;
 import org.apache.jmeter.control.GenericController;
+import org.apache.jmeter.control.IfController;
 import org.apache.jmeter.engine.StandardJMeterEngine;
 import org.apache.jmeter.extractor.JSR223PostProcessor;
 import org.apache.jmeter.extractor.RegexExtractor;
 import org.apache.jmeter.extractor.json.jsonpath.JSONPostProcessor;
 import org.apache.jmeter.modifiers.CounterConfig;
 import org.apache.jmeter.modifiers.JSR223PreProcessor;
+import org.apache.jmeter.processor.PreProcessor;
 import org.apache.jmeter.protocol.http.control.CookieManager;
 import org.apache.jmeter.protocol.http.control.Header;
 import org.apache.jmeter.protocol.http.control.HeaderManager;
+import org.apache.jmeter.protocol.http.sampler.HTTPSamplerBase;
 import org.apache.jmeter.protocol.http.sampler.HTTPSamplerProxy;
 import org.apache.jmeter.reporters.ResultCollector;
 import org.apache.jmeter.samplers.SampleEvent;
 import org.apache.jmeter.samplers.SampleListener;
 import org.apache.jmeter.samplers.SampleResult;
-import org.apache.jmeter.testelement.TestElement;
+import org.apache.jmeter.testelement.AbstractTestElement;
 import org.apache.jmeter.testelement.TestPlan;
 import org.apache.jmeter.testelement.TestStateListener;
 import org.apache.jmeter.save.SaveService;
@@ -47,12 +50,18 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -60,9 +69,10 @@ public class JMeterEngineManager {
     private static final Logger log = LoggerFactory.getLogger(JMeterEngineManager.class);
 
     private static final AtomicBoolean initialized = new AtomicBoolean(false);
-    private StandardJMeterEngine jmeterEngine;
-    private Thread executionThread;
+    private volatile StandardJMeterEngine jmeterEngine;
+    private volatile Thread executionThread;
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
+    private final AtomicBoolean stopRequested = new AtomicBoolean(false);
 
     public interface ExecutionCallback {
         void onTestStarted();
@@ -115,13 +125,14 @@ public class JMeterEngineManager {
             throw new IllegalStateException("A load test is already in progress");
         }
 
-        ensureInitialized();
         metricsCollector.reset();
+        stopRequested.set(false);
+        isRunning.set(true);
 
         executionThread = new Thread(() -> {
-            isRunning.set(true);
             boolean cancelled = false;
             try {
+                ensureInitialized();
                 if (callback != null) {
                     callback.onTestStarted();
                 }
@@ -131,24 +142,41 @@ public class JMeterEngineManager {
 
                 jmeterEngine.configure(testPlanTree);
                 jmeterEngine.runTest();
-
-                // Wait until engine is done
-                while (jmeterEngine.isActive()) {
-                    Thread.sleep(200);
+                if (stopRequested.get()) jmeterEngine.stopTest(false);
+                // Wait for the engine future, including teardown; propagate asynchronous failures.
+                while (true) {
+                    try {
+                        jmeterEngine.awaitTermination(Duration.ofSeconds(1));
+                        break;
+                    } catch (TimeoutException ignored) { }
                 }
             } catch (InterruptedException e) {
                 cancelled = true;
                 log.info("Load test thread was interrupted");
+                // Do not archive/clear metrics until JMeter has really stopped emitting samples.
+                if (jmeterEngine != null) {
+                    stopAndAwaitEngine();
+                }
             } catch (Throwable t) {
                 log.error("Error during load test execution", t);
+                if (jmeterEngine != null && jmeterEngine.isActive()) {
+                    stopAndAwaitEngine();
+                }
                 if (callback != null) {
                     callback.onError(t);
                 }
                 return;
             } finally {
-                isRunning.set(false);
-                if (callback != null) {
-                    callback.onTestFinished(cancelled);
+                metricsCollector.finish();
+                // JMeter 5.6.3 keeps a static singleton even after normal completion.
+                // Replace it with an unconfigured engine so the old test tree can be collected.
+                if (jmeterEngine != null) new StandardJMeterEngine();
+                jmeterEngine = null;
+                executionThread = null;
+                try {
+                    if (callback != null) callback.onTestFinished(cancelled || stopRequested.get());
+                } finally {
+                    isRunning.set(false);
                 }
             }
         }, "JMeter-Engine-Worker");
@@ -158,6 +186,7 @@ public class JMeterEngineManager {
     }
 
     public synchronized void stopTest(boolean stopImmediately) {
+        if (isRunning.get()) stopRequested.set(true);
         if (isRunning.get() && jmeterEngine != null) {
             log.info("Stopping load test, immediate={}", stopImmediately);
             jmeterEngine.stopTest(stopImmediately);
@@ -169,6 +198,20 @@ public class JMeterEngineManager {
 
     public boolean isRunning() {
         return isRunning.get();
+    }
+
+    private void stopAndAwaitEngine() {
+        jmeterEngine.stopTest(true);
+        while (true) {
+            try {
+                jmeterEngine.awaitTermination(Duration.ofSeconds(1));
+                return;
+            } catch (TimeoutException | InterruptedException ignored) {
+                // Finish shutdown before archiving samples or releasing the plan.
+            } catch (ExecutionException | NullPointerException finishedOrNotStarted) {
+                return;
+            }
+        }
     }
 
     public ListedHashTree buildTestPlanTree(Project project, LiveMetricsCollector metricsCollector) {
@@ -203,7 +246,7 @@ public class JMeterEngineManager {
         testPlanTree.add(cookieManager);
 
         // 3. Global Headers
-        if (project.getGlobalHeaders() != null && !project.getGlobalHeaders().isEmpty()) {
+        if (isExport && project.getGlobalHeaders() != null && !project.getGlobalHeaders().isEmpty()) {
             HeaderManager globalHeaderManager = new HeaderManager();
             globalHeaderManager.setName("Global Header Manager");
             for (KeyValuePair kv : project.getGlobalHeaders()) {
@@ -220,6 +263,10 @@ public class JMeterEngineManager {
         threadGroup.setName("VUser Pool (" + vuser.getThreadCount() + " Users)");
         threadGroup.setNumThreads(vuser.getThreadCount());
         threadGroup.setRampUp(vuser.getRampUpSeconds());
+        threadGroup.setProperty(org.apache.jmeter.threads.AbstractThreadGroup.ON_SAMPLE_ERROR,
+                vuser.isContinueOnError()
+                        ? org.apache.jmeter.threads.AbstractThreadGroup.ON_SAMPLE_ERROR_CONTINUE
+                        : org.apache.jmeter.threads.AbstractThreadGroup.ON_SAMPLE_ERROR_STOPTHREAD);
 
         LoopController loopController = new LoopController();
         if (vuser.isDurationBased()) {
@@ -300,20 +347,25 @@ public class JMeterEngineManager {
             testPlanTree.add(viewResults);
         }
 
+        if (vuser.getIntervalMs() > 0) {
+            ConstantTimer globalTimer = new ConstantTimer();
+            globalTimer.setName("Run Interval (" + vuser.getIntervalMs() + "ms)");
+            globalTimer.setDelay(String.valueOf(vuser.getIntervalMs()));
+            threadGroupTree.add(globalTimer);
+        }
+
         // 7. Test Modules and Test Cases (EchoAPI structure)
         for (TestModule module : project.getModules()) {
             if (!module.isEnabled()) continue;
 
             for (TestCase testCase : module.getTestCases()) {
-                if (!testCase.isEnabled()) continue;
+                if (!testCase.isEnabled() || testCase.getSteps() == null) continue;
 
                 for (TestStep step : testCase.getSteps()) {
-                    if (!step.isEnabled()) continue;
-
                     addStepToTree(threadGroupTree,
                             activeEnvironment != null ? activeEnvironment.getBaseUrl() : project.getBaseUrl(),
                             activeEnvironment != null,
-                            module.getName(), testCase.getName(), step,
+                            module.getName(), testCase.getName(), step, project.getGlobalHeaders(), isExport,
                             stepMaxResponseTimes);
                 }
             }
@@ -497,11 +549,30 @@ public class JMeterEngineManager {
 
     private void addStepToTree(ListedHashTree parentTree, String defaultBaseUrl, boolean useEnvironmentBase,
                                String moduleName, String caseName, TestStep step,
+                               List<KeyValuePair> globalHeaders, boolean isExport,
                                Map<String, Long> stepMaxResponseTimes) {
+        if (!step.isEnabled()) return;
+
+        String stepFullName = "[" + moduleName + " > " + caseName + "] " + step.getName();
+        ConditionConfig condition = step.getCondition();
+        if (condition != null) {
+            IfController controller = new IfController();
+            controller.setName(stepFullName);
+            controller.setCondition(JMeterCondition.expression(condition));
+            controller.setUseExpression(true);
+            controller.setEvaluateAll(false);
+            ListedHashTree branch = (ListedHashTree) parentTree.add(controller);
+            if (condition.getSteps() != null) {
+                for (TestStep child : condition.getSteps()) {
+                    addStepToTree(branch, defaultBaseUrl, useEnvironmentBase, moduleName, caseName,
+                            child, globalHeaders, isExport, stepMaxResponseTimes);
+                }
+            }
+            return;
+        }
+
         HttpRequestConfig req = step.getRequest();
         HTTPSamplerProxy sampler = new HTTPSamplerProxy();
-        
-        String stepFullName = "[" + moduleName + " > " + caseName + "] " + step.getName();
         // Keep each step isolated in its own controller so step-specific config
         // elements cannot leak into another request.
         GenericController stepController = new GenericController();
@@ -512,7 +583,7 @@ public class JMeterEngineManager {
 
         // Keep legacy absolute step URLs when no environment profile is configured.
         // Once a profile is selected, its base URL intentionally replaces the origin.
-        String rawTarget = req.getResolvedUrl();
+        String rawTarget = normalizeMustacheVars(req.getResolvedUrl());
         String targetUrl = useEnvironmentBase
                 ? resolveUrl(rawTarget, defaultBaseUrl)
                 : resolveRelativeUrl(rawTarget, defaultBaseUrl);
@@ -522,14 +593,20 @@ public class JMeterEngineManager {
         sampler.setMethod(req.getMethod().name());
         sampler.setFollowRedirects(true);
         sampler.setUseKeepAlive(true);
-        sampler.setConnectTimeout(String.valueOf(req.getTimeoutMs()));
-        sampler.setResponseTimeout(String.valueOf(req.getTimeoutMs()));
+        if (isLikelyDownloadUrl(targetUrl)) {
+            // Stream large downloads without retaining the payload in SampleResult.
+            // JMeter still consumes the whole response and records its byte count and MD5.
+            sampler.setMD5(true);
+        }
+        int timeoutMs = requestTimeoutForUrl(targetUrl, req.getTimeoutMs());
+        sampler.setConnectTimeout(String.valueOf(timeoutMs));
+        sampler.setResponseTimeout(String.valueOf(timeoutMs));
 
         // Query parameters
         if (req.getQueryParams() != null) {
             for (KeyValuePair param : req.getQueryParams()) {
                 if (param.isEnabled() && param.getKey() != null && !param.getKey().trim().isEmpty()) {
-                    sampler.addArgument(param.getKey().trim(), param.getValue() != null ? param.getValue() : "");
+                    sampler.addArgument(normalizeMustacheVars(param.getKey().trim()), normalizeMustacheVars(param.getValue() != null ? param.getValue() : ""));
                 }
             }
         }
@@ -537,35 +614,27 @@ public class JMeterEngineManager {
         // Body Content
         if (req.getBodyType() != HttpRequestConfig.BodyType.NONE && req.getBody() != null && !req.getBody().isEmpty()) {
             sampler.setPostBodyRaw(true);
-            sampler.addNonEncodedArgument("", req.getBody(), "");
+            sampler.addNonEncodedArgument("", normalizeMustacheVars(req.getBody()), "");
         }
 
         // Step-specific headers must be inserted before the sampler. JMeter's
         // compiler processes ListedHashTree in order when collecting configs.
-        if (req.getHeaders() != null && !req.getHeaders().isEmpty()) {
+        if (isExport && req.getHeaders() != null && !req.getHeaders().isEmpty()) {
             HeaderManager stepHeaderManager = new HeaderManager();
             stepHeaderManager.setName(step.getName() + " Headers");
             Map<String, String> normalizedHeaders = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-            for (KeyValuePair h : req.getHeaders()) {
-                if (h.isEnabled() && h.getKey() != null && !h.getKey().trim().isEmpty()) {
-                    normalizedHeaders.put(h.getKey().trim(), h.getValue() != null ? h.getValue() : "");
-                }
-            }
+            addEnabledHeaders(normalizedHeaders, req.getHeaders());
             normalizedHeaders.forEach((key, value) -> stepHeaderManager.add(new Header(key, value)));
             stepTree.add(stepHeaderManager);
         }
 
         ListedHashTree samplerTree = (ListedHashTree) stepTree.add(sampler);
 
-        // The embedded engine can discard scoped HeaderManager instances while
-        // compiling a programmatic tree. Apply the exact Step headers immediately
-        // before sampling as well, including per-thread ${variable} resolution.
-        if (req.getHeaders() != null && !req.getHeaders().isEmpty()) {
-            JSR223PreProcessor headerPreProcessor = new JSR223PreProcessor();
-            headerPreProcessor.setName(step.getName() + " Header PreProcessor");
-            headerPreProcessor.setProperty("scriptLanguage", "groovy");
-            headerPreProcessor.setProperty("script", buildHeaderPreProcessorScript(req.getHeaders()));
-            samplerTree.add(headerPreProcessor);
+        if (!isExport) {
+            Map<String, String> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            addEnabledHeaders(headers, globalHeaders);
+            addEnabledHeaders(headers, req.getHeaders());
+            if (!headers.isEmpty()) samplerTree.add(new RequestHeadersPreProcessor(headers));
         }
 
         // Variable Extractors (JSONPath / Regex) for chaining between steps
@@ -775,33 +844,50 @@ public class JMeterEngineManager {
                "}\n";
     }
 
-    static String buildHeaderPreProcessorScript(java.util.List<KeyValuePair> headers) {
-        Map<String, String> normalized = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    private static void addEnabledHeaders(Map<String, String> target, List<KeyValuePair> headers) {
+        if (headers == null) return;
         for (KeyValuePair header : headers) {
-            if (header.isEnabled() && header.getKey() != null && !header.getKey().trim().isEmpty()) {
-                normalized.put(header.getKey().trim(), header.getValue() != null ? header.getValue() : "");
+            if (header.isEnabled() && header.getKey() != null && !header.getKey().isBlank()) {
+                target.put(header.getKey().trim(),
+                        normalizeMustacheVars(header.getValue() == null ? "" : header.getValue()));
             }
         }
-
-        StringBuilder script = new StringBuilder();
-        script.append("import org.apache.jmeter.protocol.http.control.Header\n")
-                .append("import org.apache.jmeter.protocol.http.control.HeaderManager\n")
-                .append("def resolveValue = { String value ->\n")
-                .append("    value.replaceAll(/\\$\\{([^}]+)\\}/) { all, name -> vars.get(name) ?: all }\n")
-                .append("}\n")
-                .append("def manager = new HeaderManager()\n");
-        normalized.forEach((key, value) -> script.append("manager.add(new Header(")
-                .append(groovyString(key)).append(", resolveValue(")
-                .append(groovyString(value)).append(")))\n"));
-        script.append("sampler.setHeaderManager(manager)\n");
-        return script.toString();
     }
 
-    private static String groovyString(String value) {
-        return "'" + value.replace("\\", "\\\\")
-                .replace("'", "\\'")
-                .replace("\r", "\\r")
-                .replace("\n", "\\n") + "'";
+    private static final class RequestHeadersPreProcessor extends AbstractTestElement implements PreProcessor {
+        private static final Pattern VARIABLE = Pattern.compile("\\$\\{([^}]+)}");
+        private final Map<String, String> headers;
+
+        private RequestHeadersPreProcessor(Map<String, String> headers) {
+            this.headers = Map.copyOf(headers);
+            setName("Apply request headers");
+        }
+
+        @Override
+        public Object clone() {
+            return new RequestHeadersPreProcessor(headers);
+        }
+
+        @Override
+        public void process() {
+            var context = getThreadContext();
+            if (!(context.getCurrentSampler() instanceof HTTPSamplerBase sampler)) return;
+            var vars = context.getVariables();
+            HeaderManager manager = new HeaderManager();
+            headers.forEach((name, template) -> {
+                String value = VARIABLE.matcher(template).replaceAll(match -> {
+                    String resolved = vars.get(match.group(1));
+                    return Matcher.quoteReplacement(resolved == null ? match.group() : resolved);
+                });
+                manager.add(new Header(name, value));
+            });
+            sampler.setHeaderManager(manager);
+        }
+    }
+
+    public static String normalizeMustacheVars(String input) {
+        if (input == null || !input.contains("{{")) return input;
+        return input.replaceAll("\\{\\{\\s*([a-zA-Z0-9_.-]+)\\s*\\}\\}", "\\${$1}");
     }
 
     /**
@@ -886,6 +972,17 @@ public class JMeterEngineManager {
                 message = "OK";
             }
 
+            String responseBody = "";
+            if (result instanceof org.apache.jmeter.protocol.http.sampler.HTTPSampleResult httpResponse) {
+                String contentType = httpResponse.getContentType();
+                if (shouldCaptureResponseBody(contentType)) {
+                    responseBody = result.getResponseDataAsString();
+                } else {
+                    responseBody = "[Binary response omitted; " + Math.max(0, result.getBytesAsLong())
+                            + " bytes received; " + (contentType == null ? "unknown content type" : contentType) + "]";
+                }
+            }
+
             SampleResultRecord record = new SampleResultRecord(
                     result.getTimeStamp(),
                     result.getSampleLabel(),
@@ -900,7 +997,7 @@ public class JMeterEngineManager {
                     result.getRequestHeaders(),
                     result.getSamplerData(),
                     result.getResponseHeaders(),
-                    result.getResponseDataAsString(),
+                    responseBody,
                     resTimeStatus
             );
 
@@ -928,6 +1025,28 @@ public class JMeterEngineManager {
         public void testEnded(String host) {
             collector.updateActiveThreads(0);
         }
+    }
+
+    private int requestTimeoutForUrl(String url, int configuredTimeoutMs) {
+        int timeout = Math.max(1000, configuredTimeoutMs);
+        boolean likelyDownload = isLikelyDownloadUrl(url);
+        return likelyDownload && timeout <= 10000 ? 600000 : timeout;
+    }
+
+    private boolean isLikelyDownloadUrl(String url) {
+        if (url == null) return false;
+        String path = url.split("[?#]", 2)[0].toLowerCase(java.util.Locale.ROOT);
+        return path.matches(".*\\.(apk|aab|zip|gz|tgz|tar|7z|rar|pdf|dmg|exe|msi|iso|bin)$");
+    }
+
+    private static boolean shouldCaptureResponseBody(String contentType) {
+        if (contentType == null || contentType.isBlank()) return true;
+        String mimeType = contentType.toLowerCase(java.util.Locale.ROOT).split(";", 2)[0].trim();
+        return mimeType.startsWith("text/") || mimeType.equals("application/json")
+                || mimeType.endsWith("+json") || mimeType.equals("application/xml")
+                || mimeType.endsWith("+xml") || mimeType.contains("javascript")
+                || mimeType.equals("application/x-www-form-urlencoded")
+                || mimeType.equals("application/graphql");
     }
 
     private void parseAndApplyUrlToSampler(HTTPSamplerProxy sampler, String targetUrl) {

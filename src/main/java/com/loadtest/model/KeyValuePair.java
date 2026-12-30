@@ -24,6 +24,13 @@ public class KeyValuePair {
         this.value = value;
     }
 
+    public KeyValuePair(boolean enabled, String key, String value, String description) {
+        this.enabled = enabled;
+        this.key = key;
+        this.value = value;
+        this.description = description != null ? description : "";
+    }
+
     public boolean isEnabled() {
         return enabled;
     }

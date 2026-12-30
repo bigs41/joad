@@ -27,6 +27,7 @@ public class EchoLoadApp extends Application {
         primaryStage.setOnCloseRequest(controller::handleCloseRequest);
         primaryStage.show();
         primaryStage.setMaximized(true);
+        controller.startIdleMemoryTracking();
     }
 
     public static void main(String[] args) {

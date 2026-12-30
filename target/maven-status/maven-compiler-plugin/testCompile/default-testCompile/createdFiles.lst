@@ -1,6 +1,14 @@
+com\loadtest\util\ReportExporterTest.class
+com\loadtest\util\TestRunStorageSurrealIntegrationTest$1.class
+com\loadtest\model\HttpRequestConfigTest.class
+com\loadtest\util\TestRunStorageSurrealIntegrationTest$Fixture.class
+com\loadtest\util\ProjectStorageTest.class
 com\loadtest\jmeter\JMeterEngineManagerTest$1.class
-com\loadtest\jmeter\JMeterEngineManagerTest$2.class
 com\loadtest\jmeter\PostScriptTest.class
-com\loadtest\metrics\SampleResultRecordTest.class
 com\loadtest\jmeter\JMeterEngineManagerTest.class
 com\loadtest\util\CurlImporterTest.class
+com\loadtest\jmeter\JMeterEngineManagerTest$2.class
+com\loadtest\metrics\SampleResultRecordTest.class
+com\loadtest\jmeter\JMeterEngineManagerTest$3.class
+com\loadtest\metrics\JMeterReportParserTest.class
+com\loadtest\util\TestRunStorageSurrealIntegrationTest.class

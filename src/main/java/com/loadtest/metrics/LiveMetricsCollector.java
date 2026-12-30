@@ -14,9 +14,10 @@ public class LiveMetricsCollector {
 
     // Timeline buckets (1-second granularity) for charts
     private final Map<Long, SecondBucket> secondBuckets = new ConcurrentSkipListMap<>();
-    private final List<Long> allLatencies = new CopyOnWriteArrayList<>();
+    private final List<Long> allLatencies = new ArrayList<>();
 
     private long startTime = 0;
+    private long endTime = 0;
     private long totalRequests = 0;
     private long totalErrors = 0;
     private long totalLatency = 0;
@@ -33,6 +34,7 @@ public class LiveMetricsCollector {
         secondBuckets.clear();
         allLatencies.clear();
         startTime = System.currentTimeMillis();
+        endTime = 0;
         totalRequests = 0;
         totalErrors = 0;
         totalLatency = 0;
@@ -59,6 +61,7 @@ public class LiveMetricsCollector {
         // Timeline bucket for charts
         long sec = record.getTimestamp() / 1000;
         secondBuckets.computeIfAbsent(sec, SecondBucket::new).addSample(record);
+        secondBuckets.get(sec).maxActiveThreads = Math.max(secondBuckets.get(sec).maxActiveThreads, activeThreads);
         if (allLatencies.size() < 100000) {
             allLatencies.add(record.getResponseTimeMs());
         }
@@ -70,8 +73,8 @@ public class LiveMetricsCollector {
             requestTimestamps.pollFirst();
         }
 
-        // Limit recent records to 1500
-        if (recentRecords.size() > 1500) {
+        // Complete request details are spooled by the listener; RAM holds only a small live window.
+        if (recentRecords.size() >= 500) {
             recentRecords.remove(0);
         }
         recentRecords.add(record);
@@ -101,7 +104,7 @@ public class LiveMetricsCollector {
         }
         double currentTps = requestTimestamps.size() / 3.0; // requests per sec over last 3s window
 
-        long elapsedSec = startTime == 0 ? 0 : Math.max(1, (now - startTime) / 1000);
+        long elapsedSec = startTime == 0 ? 0 : Math.max(1, ((endTime == 0 ? now : endTime) - startTime) / 1000);
         double overallTps = (double) totalRequests / elapsedSec;
 
         return new LiveMetricsSnapshot(
@@ -139,7 +142,19 @@ public class LiveMetricsCollector {
     }
 
     public List<Long> getAllLatencies() {
-        return allLatencies;
+        synchronized (this) { return new ArrayList<>(allLatencies); }
+    }
+
+    public synchronized void finish() {
+        endTime = System.currentTimeMillis();
+        activeThreads = 0;
+        requestTimestamps.clear();
+    }
+
+    /** Call only after the final report has been copied and saved. Listeners survive for the next run. */
+    public synchronized void releaseRunData() {
+        reset();
+        startTime = 0;
     }
 
     public void addSnapshotListener(Consumer<LiveMetricsSnapshot> listener) {
@@ -156,6 +171,7 @@ public class LiveMetricsCollector {
         private long successCount = 0;
         private long failCount = 0;
         private long totalLatency = 0;
+        private int maxActiveThreads;
         private final Map<String, long[]> stepStats = new ConcurrentHashMap<>(); // step -> [totalLatency, count]
 
         public SecondBucket(long secondEpoch) {
@@ -179,6 +195,7 @@ public class LiveMetricsCollector {
 
         public long getSecondEpoch() { return secondEpoch; }
         public long getTotalRequests() { return totalRequests; }
+        public int getMaxActiveThreads() { return maxActiveThreads; }
         public long getSuccessCount() { return successCount; }
         public long getFailCount() { return failCount; }
         public double getAvgLatency() { return totalRequests == 0 ? 0 : (double) totalLatency / totalRequests; }

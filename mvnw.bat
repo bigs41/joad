@@ -1,4 +1,13 @@
 @echo off
-set "JAVA_HOME=C:\Program Files\Chat2DB Community\runtime"
-set "PATH=%JAVA_HOME%\bin;d:\Project\loadtest\tools\apache-maven-3.9.6\bin;%PATH%"
-"d:\Project\loadtest\tools\apache-maven-3.9.6\bin\mvn.cmd" %*
+setlocal
+if exist "%~dp0..\tools\apache-maven-3.9.6\bin\mvn.cmd" (
+    call "%~dp0..\tools\apache-maven-3.9.6\bin\mvn.cmd" %*
+    exit /b
+)
+where mvn.cmd >nul 2>&1
+if errorlevel 1 (
+    echo Maven was not found. Install Maven and add its bin directory to PATH.
+    exit /b 1
+)
+call mvn.cmd %*
+exit /b

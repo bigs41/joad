@@ -1,0 +1,19 @@
+# Copy to %USERPROFILE%/.echoload/surrealdb.properties only to override defaults.
+# Local mode: EchoLoad launches a persistent, loopback-only SurrealDB 3.3 server.
+endpoint=http://127.0.0.1:18765
+namespace=echoload
+database=history
+autoStart=true
+autoProvision=true
+timeoutSeconds=60
+# Optional absolute paths (use forward slashes on Windows):
+# binary=C:/Users/your-user/.echoload/tools/surreal.exe
+# dataDir=C:/Users/your-user/.echoload/surrealdb
+
+# For an existing server, change endpoint and set autoStart/autoProvision=false.
+# Create namespace/database first and use credentials allowed to define tables/indexes.
+# Prefer environment variables ECHOLOAD_SURREAL_USER / ECHOLOAD_SURREAL_PASSWORD
+# or ECHOLOAD_SURREAL_TOKEN for secrets.
+# user=
+# password=
+# token=

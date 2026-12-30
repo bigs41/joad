@@ -1,10 +1,12 @@
 package com.loadtest.model;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class TestStep {
@@ -16,6 +18,7 @@ public class TestStep {
     private List<VariableExtractor> extractors = new ArrayList<>();
     private List<StepAssertion> assertions = new ArrayList<>();
     private String postScript = "";
+    private ConditionConfig condition;
 
     public TestStep() {
     }
@@ -23,6 +26,32 @@ public class TestStep {
     public TestStep(String name, HttpMethod method, String url) {
         this.name = name;
         this.request = new HttpRequestConfig(method, url);
+    }
+
+    public static TestStep newCondition() {
+        TestStep step = new TestStep();
+        step.setName("Condition");
+        step.setRequest(null);
+        step.condition = new ConditionConfig();
+        step.condition.getRules().add(new ConditionRule());
+        return step;
+    }
+
+    public static Stream<TestStep> walk(List<TestStep> steps, boolean enabledOnly) {
+        if (steps == null) return Stream.empty();
+        return steps.stream().filter(step -> !enabledOnly || step.isEnabled()).flatMap(step -> {
+            if (step.condition == null) return Stream.of(step);
+            return Stream.concat(Stream.of(step), walk(step.condition.getSteps(), enabledOnly));
+        });
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public ConditionConfig getCondition() {
+        return condition;
+    }
+
+    public void setCondition(ConditionConfig condition) {
+        this.condition = condition;
     }
 
     public String getId() {
@@ -91,6 +120,6 @@ public class TestStep {
 
     @Override
     public String toString() {
-        return name + " (" + (request != null ? request.getMethod() : "REQ") + ")";
+        return name + " (" + (condition != null ? "IF" : request != null ? request.getMethod() : "REQ") + ")";
     }
 }

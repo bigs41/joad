@@ -1,6 +1,7 @@
 package com.loadtest.metrics;
 
 public class JMeterChartPoint {
+    public JMeterChartPoint() { this(0, 0, null); }
     private final double x;
     private final double y;
     private final String formattedX;

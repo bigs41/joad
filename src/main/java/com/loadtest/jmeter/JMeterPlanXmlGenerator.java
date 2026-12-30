@@ -157,7 +157,6 @@ public class JMeterPlanXmlGenerator {
                 for (TestCase testCase : module.getTestCases()) {
                     if (!testCase.isEnabled() || testCase.getSteps() == null) continue;
                     for (TestStep step : testCase.getSteps()) {
-                        if (!step.isEnabled()) continue;
                         appendStepXml(sb, module.getName(), testCase.getName(), step, defaultBaseUrl);
                     }
                 }
@@ -179,7 +178,29 @@ public class JMeterPlanXmlGenerator {
     }
 
     private static void appendStepXml(StringBuilder sb, String modName, String caseName, TestStep step, String defaultBaseUrl) {
+        if (!step.isEnabled()) return;
+
         String stepFullName = "[" + modName + " > " + caseName + "] " + step.getName();
+        ConditionConfig condition = step.getCondition();
+        if (condition != null) {
+            sb.append("        <IfController guiclass=\"IfControllerPanel\" testclass=\"IfController\" testname=\"")
+                    .append(escapeXml(stepFullName)).append("\" enabled=\"true\">\n");
+            // Write the expression verbatim (apart from XML escaping), including its Groovy newlines.
+            sb.append("          <stringProp name=\"IfController.condition\">")
+                    .append(escapeXml(JMeterCondition.expression(condition))).append("</stringProp>\n");
+            sb.append("          <boolProp name=\"IfController.evaluateAll\">false</boolProp>\n");
+            sb.append("          <boolProp name=\"IfController.useExpression\">true</boolProp>\n");
+            sb.append("        </IfController>\n");
+            sb.append("        <hashTree>\n");
+            if (condition.getSteps() != null) {
+                for (TestStep child : condition.getSteps()) {
+                    appendStepXml(sb, modName, caseName, child, defaultBaseUrl);
+                }
+            }
+            sb.append("        </hashTree>\n");
+            return;
+        }
+
         HttpRequestConfig req = step.getRequest() != null ? step.getRequest() : new HttpRequestConfig();
 
         // Step Controller

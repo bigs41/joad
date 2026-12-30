@@ -1,0 +1,8 @@
+# Maven-generated outputs. Existing tracked artifacts remain tracked.
+/target/
+
+# Windows distribution: bundled JRE is built locally (build-exe.bat), not stored in git.
+dist/EchoLoad/runtime/
+
+# Editor extension packages (accidental commits).
+*.vsix

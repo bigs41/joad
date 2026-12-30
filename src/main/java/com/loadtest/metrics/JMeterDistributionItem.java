@@ -1,6 +1,7 @@
 package com.loadtest.metrics;
 
 public class JMeterDistributionItem {
+    public JMeterDistributionItem() { this("", 0, 0, null); }
     private final String category;
     private final long count;
     private final double percentage;

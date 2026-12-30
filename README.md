@@ -1,5 +1,7 @@
 # EchoLoad - JMeter Modular Load Tester (JavaFX GUI)
 
+Completed test history now uses persistent SurrealDB storage. See [SURREALDB.md](SURREALDB.md) for local installation, connection settings, paginated request history, and legacy archive import.
+
 ระบบทดสอบโหลด (Load Testing System) แบบ GUI บน Desktop พัฒนาด้วย **Java (JavaFX)** โดยมี **Apache JMeter 5.6.3** เป็น Core Engine ในการประมวลผล Test Plan และ VUsers แบบ In-Memory Real-time
 
 ---
@@ -17,6 +19,10 @@
   - **Variable Extractors (Chaining/Correlation):** ดึงค่าจาก Response (JSONPath เช่น `$.data.token` หรือ Regex) เพื่อส่งต่อเป็นตัวแปรไปยัง Step ถัดไปแบบ EchoAPI
   - **Assertions:** ตรวจสอบความถูกต้อง (Status Code, Response Body Contains, Max Response Time)
   - **Think Time / Delay:** กำหนดเวลารอระหว่าง Step จำลองพฤติกรรมผู้ใช้งานจริง
+- **IF Condition:** เลือก `+ Add Steps → Tools → IF · Condition` ในหน้า Steps แล้วเพิ่ม API Request หรือ Condition ซ้อนกันผ่าน `+ Add Sub-Steps` ขั้นตอนย่อยจะรันเฉพาะเมื่อผลรวมของกฎเป็นจริง ทั้งใน EchoLoad และไฟล์ `.jmx` ที่ export
+  - ตัวอย่าง: `{{ticket_status}} Eq 200` และ `AND {{check_in_at}} Eq 0` ตั้งให้รัน API เช็กอินเฉพาะเมื่อทั้งสองข้อเป็นจริง
+  - ใช้ตัวแปรแบบ `{{variable}}` หรือ `${variable}` เช่น ตัวแปรจาก Extractor, CSV หรือ Environment กฎที่อ้างถึงตัวแปรที่ยังไม่ได้กำหนดจะได้ผลเป็นเท็จ
+  - กฎ `AND` / `OR` จะประเมินจากบนลงล่าง เช่น `A OR B AND C` หมายถึง `(A OR B) AND C` การเทียบ `Eq` เทียบข้อความ ส่วน `LT`, `LTE`, `GT`, `GTE` เทียบตัวเลข
 
 ### 2. กำหนดข้อมูล VUser ด้วยการ Import CSV
 - **Concurrency Profile:**
@@ -110,3 +116,25 @@ load-test/
 │       └── java/com/loadtest/jmeter/
 │           └── JMeterEngineManagerTest.java # End-to-end integration test
 ```
+# Test history and memory cleanup
+
+Each load test automatically saves its summary, charts, start/end time, status
+(FINISHED, CANCELLED or ERROR), project name and VU configuration to
+`%USERPROFILE%\.echoload\history`. Open the **Test History** tab
+and select **Open Report** to review or export a previous run after restarting the app.
+Choose **Open Live Monitor** to view saved endpoint statistics, graph and request logs.
+New runs stream every request/response to a JSONL file and open it in pages of 500
+records using **Previous Requests** and **Next Requests**. Older runs still show
+saved summary rows and available charts; their unsaved request bodies and VU history
+cannot be recovered.
+
+After saving, EchoLoad clears live logs, preview queues, per-sample latency lists,
+timeline buckets and the completed JMeter plan. Summary Report then reads the saved
+file from disk. Leaving Summary Report clears its displayed data; returning reloads
+the selected file. Test History reads only list columns, without loading report
+charts into memory. Live Monitor also reloads its saved table and graph after
+completion, releases its displayed page when leaving the tab, and reads only
+500 request records at a time. **Clear Report Display** releases the selected report manually.
+The JVM is asked to reclaim unused memory; the amount returned to Windows depends
+on the JVM garbage collector. If saving fails, results remain in memory and
+**Test History > Retry Save** saves them before another run or application close.

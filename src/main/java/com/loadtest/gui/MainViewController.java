@@ -1,4 +1,5 @@
 package com.loadtest.gui;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import javafx.geometry.Point2D;
 import javafx.scene.layout.StackPane;
 import javafx.scene.shape.Line;
@@ -11,8 +12,13 @@ import javafx.scene.image.PixelFormat;
 import javafx.scene.image.WritableImage;
 import javafx.scene.control.MenuButton;
 import javafx.scene.input.MouseButton;
+import javafx.scene.shape.Arc;
+import javafx.scene.shape.ArcType;
 import javafx.scene.shape.Circle;
+import javafx.scene.shape.StrokeLineCap;
 import javafx.scene.paint.Color;
+import javafx.scene.text.Font;
+import javafx.scene.text.FontWeight;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -34,7 +40,13 @@ import com.loadtest.model.*;
 import com.loadtest.util.CsvHelper;
 import com.loadtest.util.CurlImporter;
 import com.loadtest.util.ProjectStorage;
+import com.loadtest.util.TestRunStorage;
+import javafx.animation.AnimationTimer;
+import javafx.animation.PauseTransition;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.AtomicReference;
 import javafx.application.Platform;
+import javafx.beans.value.ChangeListener;
 import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.property.SimpleIntegerProperty;
 import javafx.beans.property.SimpleLongProperty;
@@ -59,6 +71,9 @@ import javafx.scene.control.*;
 import javafx.scene.control.cell.CheckBoxTableCell;
 import javafx.scene.control.cell.TextFieldTableCell;
 import javafx.scene.input.ClipboardContent;
+import javafx.scene.input.MouseEvent;
+import javafx.scene.input.ScrollEvent;
+import javafx.scene.input.KeyEvent;
 import javafx.scene.input.Dragboard;
 import javafx.scene.input.TransferMode;
 import javafx.scene.layout.*;
@@ -86,72 +101,97 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 import javafx.util.StringConverter;
+import javafx.util.Duration;
 
 public class MainViewController {
+    private static final ObjectMapper DETAIL_JSON_MAPPER = new ObjectMapper();
     private final Stage primaryStage;
     private Project currentProject;
     private final JMeterEngineManager jmeterManager = new JMeterEngineManager();
     private final LiveMetricsCollector metricsCollector = new LiveMetricsCollector();
-    private boolean isLoadingVUserForm = false;
+    private final ArrayBlockingQueue<SampleResultRecord> pendingLiveRecords = new ArrayBlockingQueue<>(500);
+    private final AtomicReference<LiveMetricsSnapshot> pendingSnapshot = new AtomicReference<>();
+    private AnimationTimer metricsUiTimer;
+    private TestRunStorage.Run activeRun;
+    private boolean finishingRun;
+    private File selectedSavedRun;
+    private long reportLoadGeneration;
+    private Task<TestRunStorage.Run> reportReadTask;
+    private volatile TestRunStorage.RecordLog activeRecordLog;
+    private long monitorLoadGeneration;
+    private int savedLogPage;
+    private long savedRequestCount;
+    private Label lblSavedLogPage;
+    private PauseTransition idleMemoryTimer;
+    private File idleMemoryMarker;
 
-    // Top Level UI
+    // Top Level UI & EchoAPI Multi-Case Workspace
     private BorderPane rootLayout;
     private Label statusPill;
-    private Button btnRun;
     private Button btnStop;
     private Button btnEnvironment;
     private TreeView<Object> projectTreeView;
-    private TabPane centerTabPane;
+    private TextField txtSidebarSearch;
+    private Button btnSidebarTestReport;
+    private boolean sidebarAllExpanded = true;
+
+    private TabPane workspaceTabPane;
+    private final Map<String, Tab> openCaseTabs = new LinkedHashMap<>();
+    private final Map<String, CaseWorkspacePane> openCasePanes = new LinkedHashMap<>();
+    private Tab globalReportTab;
+    private CaseReportPane globalReportPane;
+    private Tab plusTab;
+    private boolean suppressPlusTabCreation = false;
+    private boolean suppressTreeSelection = false;
+
+    // Running Case Context
+    private volatile String runningCaseId;
+    private volatile String runningCaseName;
+    private TestCase currentRunningTestCase;
+    private VUserConfig currentRunVUserConfig;
 
     // Selected item tracking
     private TestStep selectedStep;
     private TestCase selectedTestCase;
     private TestModule selectedTestModule;
-
-    // Dynamic Tab 0 Views (Step / Case / Module)
-    private Tab tabEditor;
-    private StackPane editorContainer;
-    private Node stepEditorView;
-    private Node testCaseEditorView;
-    private Node moduleEditorView;
-
-    // Step Editor Breadcrumbs
-    private Button btnStepParentCase;
-    private Label lblStepCurrentBadge;
-
-    // Test Case Editor Controls
-    private TextField txtCaseName;
-    private CheckBox chkCaseEnabled;
-    private Label lblCaseModuleBadge;
-    private TextArea txtCaseDesc;
-    private Label lblCaseSummary;
-    private TableView<TestStep> tblCaseSteps;
-    private final ObservableList<TestStep> caseStepsList = FXCollections.observableArrayList();
-
-    // Module Editor Controls
-    private TextField txtModuleName;
-    private CheckBox chkModuleEnabled;
-    private TextArea txtModuleDesc;
-    private Label lblModuleSummary;
-    private TableView<TestCase> tblModuleCases;
-    private final ObservableList<TestCase> moduleCasesList = FXCollections.observableArrayList();
-
-    // Drag and Drop tracking
-    private Integer draggedCaseStepIndex = null;
-    private Integer draggedModuleCaseIndex = null;
     private Object draggedTreeItem = null;
 
-    // Step Editor Controls
+    // Slide-Over Overlay 1: Edit API (Screenshot 3)
+    private BorderPane editApiOverlay;
+    private CaseWorkspacePane editingHostPane;
+    private Label lblEditStepBreadcrumb;
+    private Button btnSaveEditApi;
+    private Button btnSendApi;
+    private Tab tabEditHeaders;
+    private Tab tabEditParams;
+    private Tab tabPath;
+    private Tab tabEditBody;
+    private Tab tabEditExtractors;
+    private Tab tabEditPostScript;
+    private Tab tabEditAssertions;
+    private VBox editResponseEmptyBox;
+    private TabPane editResponseTabs;
+    private StackPane editRespBodyHolder;
+    private StackPane editRespHeadersHolder;
+    private StackPane editRespCookiesHolder;
+    private TextArea txtEditActualRequest;
+    private Label lblEditRespStatusBadge;
+    private Label lblEditResponseMeta;
+    private Button btnEditCopyCurl;
+    private String lastEditCurlCommand = "";
+
+    // Step Editor Controls inside Edit API Overlay
     private TextField txtStepName;
     private CheckBox chkStepEnabled;
     private ComboBox<HttpMethod> cmbMethod;
     private Label lblBaseUrlBadge;
     private TextField txtUrl;
+    private TextField txtTimeoutMs;
     private TableView<KeyValuePair> tblHeaders;
     private TableView<KeyValuePair> tblParams;
     private TableView<KeyValuePair> tblPathVars;
-    private Tab tabPath;
     private ComboBox<HttpRequestConfig.BodyType> cmbBodyType;
     private TextArea txtBodyContent;
     private TableView<VariableExtractor> tblExtractors;
@@ -159,24 +199,36 @@ public class MainViewController {
     private TableView<StepAssertion> tblAssertions;
     private TextField txtDelayMs;
 
-    // VUser & CSV Controls
-    private ComboBox<String> cmbTestMode;
-    private Label lblTestModeDesc;
-    private TextField txtThreadCount;
-    private TextField txtRampUp;
-    private boolean isUpdatingTestMode = false;
-    private RadioButton rdoIterations;
-    private RadioButton rdoDuration;
-    private TextField txtLoopCount;
-    private TextField txtDuration;
-    private CheckBox chkUseCsv;
-    private TextField txtCsvPath;
-    private TextField txtCsvVariables;
-    private ComboBox<String> cmbDelimiter;
-    private CheckBox chkRecycleEof;
-    private CheckBox chkStopThreadEof;
-    private TableView<ObservableList<String>> tblCsvPreview;
+    // Slide-Over Overlay 2: Test Results Drawer (Screenshot 8)
+    private BorderPane testResultsOverlay;
+    private CaseWorkspacePane activeResultsHostPane;
+    private Tab standaloneResultsTab;
+    private Label lblResultsTitle;
+    private Label lblResultsContextBanner;
+    private Label lblResultsOverlayStatus;
+    private Button btnOverlayStop;
+    private TabPane resultsTabPane;
+    private Node savedRequestPagerBar;
 
+    // Overview KPI Card labels & donut ring (Screenshot 8)
+    private Label lblOvFailedReq;
+    private Label lblOvTotalReq;
+    private Label lblOvFailRatePct;
+    private Arc arcFailRing;
+    private Label lblOvAvgRt;
+    private Label lblOvMinRt;
+    private Label lblOvMaxRt;
+    private Label lblOvTps;
+    private Label lblOvMinTps;
+    private Label lblOvMaxTps;
+    private Label lblOvAvgTraffic;
+    private Label lblOvQps;
+
+    // Failure Tab Table
+    private TableView<SampleResultRecord> tblFailureLogs;
+    private FilteredList<SampleResultRecord> failedOnlyRecords;
+
+    // Live Monitor Progress Metric Tags
     // Live Monitor Progress Metric Tags
     private Label tagActiveVU;
     private Label tagTotalRequests;
@@ -267,11 +319,21 @@ public class MainViewController {
     private final ObservableList<SampleResultRecord> liveRecordsList = FXCollections.observableArrayList();
     private final FilteredList<SampleResultRecord> filteredLiveRecords = new FilteredList<>(liveRecordsList, p -> true);
 
-    private enum LiveLogFilter { ALL, PASSED, FAILED }
+    private enum LiveLogFilter { ALL, PASSED, FAILED, TREE }
     private LiveLogFilter currentLiveLogFilter = LiveLogFilter.ALL;
     private Label tagFilterAll;
     private Label tagFilterPassed;
     private Label tagFilterFailed;
+    private Label tagFilterTree;
+
+    private TreeTableView<TreeLogItem> treeTableLiveLogs;
+    private TreeItem<TreeLogItem> liveTreeRoot;
+    private StackPane liveTableStack;
+    private Button btnExpandAllTree;
+    private Button btnCollapseAllTree;
+    private final Map<String, TreeItem<TreeLogItem>> treeLoopMap = new LinkedHashMap<>();
+    private final Map<String, TreeItem<TreeLogItem>> treeModuleMap = new LinkedHashMap<>();
+    private final Map<String, TreeItem<TreeLogItem>> treeCaseMap = new LinkedHashMap<>();
 
     private VBox liveProgressBox;
     private Node perfGraphCardNode;
@@ -361,19 +423,45 @@ public class MainViewController {
     public MainViewController(Stage primaryStage) {
         this.primaryStage = primaryStage;
         this.currentProject = ProjectStorage.loadSystemProjectOrDefault(Project.createDefaultSample());
+        ensureUniqueProjectIds();
         ensureEnvironmentProfiles();
+    }
+
+    private void ensureUniqueProjectIds() {
+        if (currentProject == null || currentProject.getModules() == null) return;
+        Set<String> seenIds = new HashSet<>();
+        for (TestModule mod : currentProject.getModules()) {
+            if (mod.getId() == null || mod.getId().isBlank() || !seenIds.add(mod.getId())) {
+                mod.setId(UUID.randomUUID().toString());
+                seenIds.add(mod.getId());
+            }
+            if (mod.getTestCases() != null) {
+                for (TestCase tc : mod.getTestCases()) {
+                    if (tc.getId() == null || tc.getId().isBlank() || !seenIds.add(tc.getId())) {
+                        tc.setId(UUID.randomUUID().toString());
+                        seenIds.add(tc.getId());
+                    }
+                    TestStep.walk(tc.getSteps(), false).forEach(st -> {
+                        if (st.getId() == null || st.getId().isBlank() || !seenIds.add(st.getId())) {
+                            st.setId(UUID.randomUUID().toString());
+                            seenIds.add(st.getId());
+                        }
+                    });
+                }
+            }
+        }
     }
 
     public BorderPane buildUI() {
         rootLayout = new BorderPane();
         rootLayout.getStyleClass().add("root");
 
-        // 1. Header Toolbar
+        // 1. Header Toolbar (Per-case Run lives inside CaseWorkspacePane)
         rootLayout.setTop(buildHeaderToolbar());
 
-        // 2. Main Content SplitPane (Left: Tree Explorer, Center: TabPane)
+        // 2. Main SplitPane (Left: 2-level Case Sidebar, Center: Multi-Case TabPane)
         SplitPane mainSplit = new SplitPane();
-        mainSplit.setDividerPositions(0.24);
+        mainSplit.setDividerPositions(0.22);
 
         Node leftSidebar = buildSidebar();
         Node centerContent = buildCenterTabs();
@@ -381,16 +469,50 @@ public class MainViewController {
         mainSplit.getItems().addAll(leftSidebar, centerContent);
         rootLayout.setCenter(mainSplit);
 
-        // Populate initial tree
+        // Populate 2-level project tree & open first case tab (overlays are lazily built on first use)
         refreshProjectTree();
-
-        // Bind Live Listener
         setupMetricsListeners();
-
-        // Load VUser and CSV data to form controls
-        loadVUserToForm();
+        openInitialCaseTab();
 
         return rootLayout;
+    }
+
+    /** Trims the process working set after a minute without UI activity. */
+    public void startIdleMemoryTracking() {
+        String markerPath = System.getProperty("echoLoad.idleMarker");
+        if (markerPath == null || markerPath.trim().isEmpty() || primaryStage.getScene() == null) return;
+        idleMemoryMarker = new File(markerPath);
+        Runnable activity = this::resetIdleMemoryTimer;
+        primaryStage.getScene().addEventFilter(MouseEvent.MOUSE_PRESSED, event -> activity.run());
+        primaryStage.getScene().addEventFilter(ScrollEvent.SCROLL, event -> activity.run());
+        primaryStage.getScene().addEventFilter(KeyEvent.KEY_PRESSED, event -> activity.run());
+        idleMemoryTimer = new PauseTransition(Duration.seconds(60));
+        idleMemoryTimer.setOnFinished(event -> trimAfterIdle());
+        resetIdleMemoryTimer();
+    }
+
+    private void resetIdleMemoryTimer() {
+        if (idleMemoryMarker != null && idleMemoryMarker.exists()) idleMemoryMarker.delete();
+        if (idleMemoryTimer != null) idleMemoryTimer.playFromStart();
+    }
+
+    private void trimAfterIdle() {
+        if (jmeterManager.isRunning() || finishingRun || (activeRun != null && activeRun.report == null)
+                || (reportReadTask != null && reportReadTask.isRunning())) {
+            idleMemoryTimer.playFromStart();
+            return;
+        }
+        Thread gcThread = new Thread(() -> {
+            System.gc();
+            Platform.runLater(() -> {
+                if (idleMemoryMarker != null && idleMemoryTimer.getStatus() == javafx.animation.Animation.Status.STOPPED
+                        && !jmeterManager.isRunning() && !finishingRun) {
+                    try { idleMemoryMarker.createNewFile(); } catch (Exception ignored) { }
+                }
+            });
+        }, "EchoLoad-idle-memory-trim");
+        gcThread.setDaemon(true);
+        gcThread.start();
     }
 
     private Node buildHeaderToolbar() {
@@ -398,25 +520,18 @@ public class MainViewController {
         header.getStyleClass().add("app-header");
         header.setAlignment(Pos.CENTER_LEFT);
 
-        // Logo
         VBox brandBox = new VBox(2);
-        Label title = new Label("⚡ EchoLoad JMeter");
+        Label title = new Label("⚡ EchoLoad");
         title.getStyleClass().add("brand-title");
-        Label subtitle = new Label("Modular Test Case & VUser Load Tester");
+        Label subtitle = new Label("Per-Case API & VUser Load Tester");
         subtitle.getStyleClass().add("brand-subtitle");
         brandBox.getChildren().addAll(title, subtitle);
 
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        // Status pill
         statusPill = new Label("● IDLE");
         statusPill.getStyleClass().addAll("status-pill-idle");
-
-        // Action Buttons
-        btnRun = new Button("▶  Run Load Test");
-        btnRun.getStyleClass().add("btn-primary");
-        btnRun.setOnAction(e -> startLoadTest());
 
         btnStop = new Button("⏹  Stop");
         btnStop.getStyleClass().add("btn-danger");
@@ -440,39 +555,76 @@ public class MainViewController {
         btnExportZip.getStyleClass().add("btn-secondary");
         btnExportZip.setOnAction(e -> handleExportJMeterZip());
 
-        header.getChildren().addAll(brandBox, spacer, statusPill, btnRun, btnStop, btnSave, btnEnvironment, btnOpen, btnExportZip);
+        header.getChildren().addAll(brandBox, spacer, statusPill, btnStop, btnSave, btnEnvironment, btnOpen, btnExportZip);
         return header;
     }
 
     private Node buildSidebar() {
-        VBox sidebar = new VBox(10);
+        VBox sidebar = new VBox(8);
         sidebar.getStyleClass().add("sidebar-pane");
+        sidebar.setPadding(new Insets(10, 10, 10, 10));
 
-        HBox barHeader = new HBox(6);
-        barHeader.setAlignment(Pos.CENTER_LEFT);
-        Label lblTitle = new Label("Test Modules & Cases");
-        lblTitle.getStyleClass().add("sidebar-header");
+        // 1. Search Box + Purple [+] Button
+        HBox searchRow = new HBox(8);
+        searchRow.setAlignment(Pos.CENTER_LEFT);
+
+        txtSidebarSearch = new TextField();
+        txtSidebarSearch.setPromptText("🔍 Testcase/Folder");
+        txtSidebarSearch.getStyleClass().add("sidebar-search-input");
+        HBox.setHgrow(txtSidebarSearch, Priority.ALWAYS);
+        txtSidebarSearch.textProperty().addListener((obs, o, n) -> refreshProjectTree());
+
+        MenuButton btnPlus = new MenuButton("+");
+        btnPlus.getStyleClass().add("btn-sidebar-plus");
+        MenuItem miNewCaseTop = new MenuItem("📑 New Test Case");
+        miNewCaseTop.setOnAction(e -> createAndOpenNewCase());
+        MenuItem miNewFolderTop = new MenuItem("📁 New Folder (Module)");
+        miNewFolderTop.setOnAction(e -> createNewModuleDialog());
+        btnPlus.getItems().addAll(miNewCaseTop, miNewFolderTop);
+
+        searchRow.getChildren().addAll(txtSidebarSearch, btnPlus);
+
+        // 2. Test Report Navigation Item
+        btnSidebarTestReport = new Button("📋  Test Report");
+        btnSidebarTestReport.getStyleClass().add("sidebar-nav-btn");
+        btnSidebarTestReport.setMaxWidth(Double.MAX_VALUE);
+        btnSidebarTestReport.setOnAction(e -> openGlobalReportTab());
+
+        // 3. Test Cases Section Header + Action Icons
+        HBox casesHeader = new HBox(4);
+        casesHeader.setAlignment(Pos.CENTER_LEFT);
+        casesHeader.setPadding(new Insets(4, 2, 2, 4));
+        Label lblCases = new Label("🧪  Test Cases");
+        lblCases.setStyle("-fx-text-fill: #e2e8f0; -fx-font-weight: bold; -fx-font-size: 12.5px;");
         Region sp = new Region();
         HBox.setHgrow(sp, Priority.ALWAYS);
 
-        Button btnAddModule = new Button("+ Module");
-        btnAddModule.getStyleClass().add("btn-action-small");
-        btnAddModule.setOnAction(e -> {
-            TextInputDialog dialog = new TextInputDialog("New Module");
-            dialog.setTitle("Add Module");
-            dialog.setHeaderText("Create a new test module (EchoAPI style)");
-            dialog.setContentText("Module Name:");
-            dialog.showAndWait().ifPresent(name -> {
-                TestModule m = new TestModule(name);
-                m.getTestCases().add(new TestCase("Case 1"));
-                currentProject.getModules().add(m);
-                refreshProjectTree();
-            });
+        Button btnRefreshTree = new Button("🔄");
+        btnRefreshTree.getStyleClass().add("sidebar-icon-btn");
+        btnRefreshTree.setTooltip(new Tooltip("Refresh Test Cases Tree"));
+        btnRefreshTree.setOnAction(e -> refreshProjectTree());
+
+        Button btnLocate = new Button("🎯");
+        btnLocate.getStyleClass().add("sidebar-icon-btn");
+        btnLocate.setTooltip(new Tooltip("Locate Active Test Case"));
+        btnLocate.setOnAction(e -> {
+            if (selectedTestCase != null) selectTreeItem(selectedTestCase);
         });
 
-        barHeader.getChildren().addAll(lblTitle, sp, btnAddModule);
+        Button btnToggleExpand = new Button("↕");
+        btnToggleExpand.getStyleClass().add("sidebar-icon-btn");
+        btnToggleExpand.setTooltip(new Tooltip("Expand / Collapse All Folders"));
+        btnToggleExpand.setOnAction(e -> {
+            sidebarAllExpanded = !sidebarAllExpanded;
+            if (projectTreeView != null && projectTreeView.getRoot() != null) {
+                for (TreeItem<Object> modNode : projectTreeView.getRoot().getChildren()) {
+                    modNode.setExpanded(sidebarAllExpanded);
+                }
+            }
+        });
+        casesHeader.getChildren().addAll(lblCases, sp, btnRefreshTree, btnLocate, btnToggleExpand);
 
-        // Project Tree
+        // 4. 2-Level Project Tree (All Cases -> Module (count) -> Case)
         projectTreeView = new TreeView<>();
         projectTreeView.getStyleClass().add("tree-view");
         VBox.setVgrow(projectTreeView, Priority.ALWAYS);
@@ -485,30 +637,58 @@ public class MainViewController {
                     if (empty || item == null) {
                         setText(null);
                         setGraphic(null);
+                        setStyle("");
+                    } else if (item instanceof String s) {
+                        setText("🗂  " + s);
+                        setStyle("-fx-text-fill: #94a3b8; -fx-font-weight: bold; -fx-font-size: 12px;");
+                    } else if (item instanceof TestModule m) {
+                        int count = m.getTestCases() != null ? m.getTestCases().size() : 0;
+                        setText("📁  " + m.getName() + "  (" + count + ")");
+                        setStyle(m.isEnabled()
+                                ? "-fx-text-fill: #e2e8f0; -fx-font-weight: bold; -fx-font-size: 12.5px;"
+                                : "-fx-text-fill: #64748b; -fx-font-size: 12.5px;");
+                    } else if (item instanceof TestCase tc) {
+                        boolean running = tc.getId().equals(runningCaseId);
+                        setText((running ? "● " : "📑  ") + tc.getName());
+                        if (running) {
+                            setStyle("-fx-text-fill: #a78bfa; -fx-font-weight: bold; -fx-font-size: 12.5px;");
+                        } else if (!tc.isEnabled()) {
+                            setStyle("-fx-text-fill: #64748b; -fx-font-size: 12.5px;");
+                        } else {
+                            setStyle("-fx-text-fill: #cbd5e1; -fx-font-size: 12.5px;");
+                        }
                     } else {
                         setText(item.toString());
                     }
                 }
             };
 
-            // Right click selects item before showing context menu
             cell.setOnContextMenuRequested(e -> {
                 if (!cell.isEmpty() && cell.getTreeItem() != null) {
                     projectTreeView.getSelectionModel().select(cell.getTreeItem());
                 }
             });
 
-            // Drag detection
+            cell.setOnMouseClicked(e -> {
+                if (!cell.isEmpty() && cell.getItem() instanceof TestCase tc && e.getButton() == MouseButton.PRIMARY) {
+                    Tab expectedTab = openCaseTabs.get(tc.getId());
+                    CaseWorkspacePane pane = openCasePanes.get(tc.getId());
+                    boolean needRestoreView = expectedTab == null
+                            || workspaceTabPane.getSelectionModel().getSelectedItem() != expectedTab
+                            || (pane != null && (pane.hasOverlay() || !pane.isStepsSubTabActive()));
+                    if (needRestoreView) {
+                        selectCaseFromSidebar(tc);
+                    }
+                }
+            });
+
+            // Drag & Drop for TestModule / TestCase
             cell.setOnDragDetected(event -> {
                 if (cell.isEmpty() || cell.getItem() == null) return;
                 Object item = cell.getItem();
-                if (item.equals(currentProject.getName()) || cell.getTreeItem() == projectTreeView.getRoot()) {
-                    return; // Root project cannot be dragged
-                }
+                if (item instanceof String || cell.getTreeItem() == projectTreeView.getRoot()) return;
                 Dragboard db = cell.startDragAndDrop(TransferMode.MOVE);
-                try {
-                    db.setDragView(cell.snapshot(null, null));
-                } catch (Exception ignored) {}
+                try { db.setDragView(cell.snapshot(null, null)); } catch (Exception ignored) {}
                 ClipboardContent cc = new ClipboardContent();
                 cc.putString("echoload-tree-node");
                 db.setContent(cc);
@@ -516,7 +696,6 @@ public class MainViewController {
                 event.consume();
             });
 
-            // Drag over
             cell.setOnDragOver(event -> {
                 Dragboard db = event.getDragboard();
                 if (db.hasString() && "echoload-tree-node".equals(db.getString()) && draggedTreeItem != null) {
@@ -529,31 +708,26 @@ public class MainViewController {
                 }
             });
 
-            // Drag entered: blue drop target indicator line and highlight
             cell.setOnDragEntered(event -> {
                 Dragboard db = event.getDragboard();
                 if (db.hasString() && "echoload-tree-node".equals(db.getString()) && draggedTreeItem != null) {
                     if (!cell.isEmpty() && cell.getItem() != null && cell.getItem() != draggedTreeItem) {
                         if (isValidTreeDrop(draggedTreeItem, cell.getItem())) {
-                            cell.setStyle("-fx-background-color: rgba(59, 130, 246, 0.35); -fx-border-color: #38bdf8; -fx-border-width: 2 0 2 0; -fx-background-radius: 4px;");
+                            cell.setStyle("-fx-background-color: rgba(124, 58, 237, 0.25); -fx-border-color: #8b5cf6; -fx-border-width: 2 0 2 0; -fx-background-radius: 4px;");
                         }
                     }
                 }
             });
 
-            cell.setOnDragExited(event -> {
-                cell.setStyle("");
-            });
+            cell.setOnDragExited(event -> cell.setStyle(""));
 
-            // Drop execution
             cell.setOnDragDropped(event -> {
                 Dragboard db = event.getDragboard();
                 boolean success = false;
                 if (db.hasString() && "echoload-tree-node".equals(db.getString()) && draggedTreeItem != null) {
                     if (!cell.isEmpty() && cell.getItem() != null && cell.getItem() != draggedTreeItem) {
-                        Object target = cell.getItem();
                         boolean dropAfter = event.getY() > (cell.getHeight() / 2.0);
-                        success = executeTreeDrop(draggedTreeItem, target, dropAfter);
+                        success = executeTreeDrop(draggedTreeItem, cell.getItem(), dropAfter);
                     }
                 }
                 event.setDropCompleted(success);
@@ -568,94 +742,96 @@ public class MainViewController {
             return cell;
         });
 
-        // Allow dropping TestModule onto tree background to move to end
-        projectTreeView.setOnDragOver(event -> {
-            Dragboard db = event.getDragboard();
-            if (db.hasString() && "echoload-tree-node".equals(db.getString()) && draggedTreeItem instanceof TestModule) {
-                event.acceptTransferModes(TransferMode.MOVE);
-                event.consume();
-            }
-        });
-        projectTreeView.setOnDragDropped(event -> {
-            if (draggedTreeItem instanceof TestModule mod) {
-                int srcIdx = currentProject.getModules().indexOf(mod);
-                int lastIdx = currentProject.getModules().size() - 1;
-                if (srcIdx >= 0 && srcIdx != lastIdx) {
-                    currentProject.getModules().remove(srcIdx);
-                    currentProject.getModules().add(mod);
-                    refreshProjectTree();
-                    selectTreeItem(mod);
-                    event.setDropCompleted(true);
-                    event.consume();
-                    return;
-                }
-            }
-            event.setDropCompleted(false);
-            event.consume();
-        });
-
         projectTreeView.getSelectionModel().selectedItemProperty().addListener((obs, oldVal, newVal) -> {
-            syncCurrentStepTablesToModel();
-            if (newVal == null || newVal.getValue() == null) return;
+            if (suppressTreeSelection || newVal == null || newVal.getValue() == null) return;
             Object val = newVal.getValue();
-            if (val instanceof TestStep step) {
-                selectedStep = step;
-                selectedTestCase = findCaseContainingStep(step);
-                selectedTestModule = selectedTestCase != null ? findModuleContainingCase(selectedTestCase) : null;
-                loadStepToEditor(step);
-                showStepEditor();
-                centerTabPane.getSelectionModel().select(tabEditor);
-            } else if (val instanceof TestCase tc) {
-                selectedTestCase = tc;
-                selectedTestModule = findModuleContainingCase(tc);
-                loadTestCaseToEditor(tc);
-                showTestCaseEditor();
-                centerTabPane.getSelectionModel().select(tabEditor);
+            if (val instanceof TestCase tc) {
+                selectCaseFromSidebar(tc);
             } else if (val instanceof TestModule tm) {
                 selectedTestModule = tm;
-                loadModuleToEditor(tm);
-                showModuleEditor();
-                centerTabPane.getSelectionModel().select(tabEditor);
             }
         });
 
-        // Context Menu for Tree
+        // Context Menu
         ContextMenu contextMenu = new ContextMenu();
-        MenuItem miAddCase = new MenuItem("+ Add Test Case");
+        MenuItem miAddCase = new MenuItem("+ New Test Case");
         miAddCase.setOnAction(e -> {
             TreeItem<Object> selected = projectTreeView.getSelectionModel().getSelectedItem();
+            TestModule targetModule = null;
             if (selected != null) {
-                TestModule targetModule = null;
-                if (selected.getValue() instanceof TestModule m) {
-                    targetModule = m;
-                } else if (selected.getValue() instanceof TestCase tc) {
-                    targetModule = findModuleContainingCase(tc);
-                }
-                if (targetModule != null) {
-                    TestCase tc = new TestCase("New Test Case");
-                    tc.getSteps().add(new TestStep("New Request", HttpMethod.GET, "https://httpbin.org/get"));
-                    targetModule.getTestCases().add(tc);
-                    refreshProjectTree();
-                    selectTreeItem(tc);
-                }
+                if (selected.getValue() instanceof TestModule m) targetModule = m;
+                else if (selected.getValue() instanceof TestCase tc) targetModule = findModuleContainingCase(tc);
+            }
+            if (targetModule == null && !currentProject.getModules().isEmpty()) {
+                targetModule = currentProject.getModules().get(0);
+            }
+            if (targetModule != null) {
+                TextInputDialog d = new TextInputDialog("New Test Case");
+                d.initOwner(primaryStage);
+                d.setTitle("New Test Case");
+                d.setHeaderText("Create test case in module: " + targetModule.getName());
+                d.setContentText("Case Name:");
+                final TestModule tm = targetModule;
+                d.showAndWait().ifPresent(name -> {
+                    if (!name.trim().isEmpty()) {
+                        TestCase tc = new TestCase(name.trim());
+                        tc.getSteps().add(new TestStep("GET Request", HttpMethod.GET, "https://httpbin.org/get"));
+                        tm.getTestCases().add(tc);
+                        refreshProjectTree();
+                        selectTreeItem(tc);
+                        openOrSelectCaseTab(tc);
+                    }
+                });
             }
         });
 
-        MenuItem miAddStep = new MenuItem("+ Add HTTP Step");
-        miAddStep.setOnAction(e -> {
+        MenuItem miAddModule = new MenuItem("+ New Folder (Module)");
+        miAddModule.setOnAction(e -> createNewModuleDialog());
+
+        MenuItem miRename = new MenuItem("✎ Rename");
+        miRename.setOnAction(e -> {
             TreeItem<Object> selected = projectTreeView.getSelectionModel().getSelectedItem();
-            if (selected != null) {
-                TestCase targetCase = null;
-                if (selected.getValue() instanceof TestCase tc) {
-                    targetCase = tc;
-                } else if (selected.getValue() instanceof TestStep step) {
-                    targetCase = findCaseContainingStep(step);
-                }
-                if (targetCase != null) {
-                    TestStep s = new TestStep("GET Request", HttpMethod.GET, "https://httpbin.org/get");
-                    targetCase.getSteps().add(s);
+            if (selected == null || selected.getValue() == null) return;
+            Object val = selected.getValue();
+            if (val instanceof TestModule m) {
+                TextInputDialog d = new TextInputDialog(m.getName());
+                d.initOwner(primaryStage);
+                d.setTitle("Rename Folder");
+                d.setContentText("Folder Name:");
+                d.showAndWait().ifPresent(n -> {
+                    if (!n.trim().isEmpty()) {
+                        m.setName(n.trim());
+                        refreshProjectTree();
+                    }
+                });
+            } else if (val instanceof TestCase tc) {
+                TextInputDialog d = new TextInputDialog(tc.getName());
+                d.initOwner(primaryStage);
+                d.setTitle("Rename Test Case");
+                d.setContentText("Case Name:");
+                d.showAndWait().ifPresent(n -> {
+                    if (!n.trim().isEmpty()) {
+                        tc.setName(n.trim());
+                        updateCaseTabTitle(tc);
+                        CaseWorkspacePane pane = openCasePanes.get(tc.getId());
+                        if (pane != null) pane.refreshAll();
+                        refreshProjectTree();
+                    }
+                });
+            }
+        });
+
+        MenuItem miDupCase = new MenuItem("📋 Duplicate Case");
+        miDupCase.setOnAction(e -> {
+            TreeItem<Object> selected = projectTreeView.getSelectionModel().getSelectedItem();
+            if (selected != null && selected.getValue() instanceof TestCase tc) {
+                TestModule mod = findModuleContainingCase(tc);
+                if (mod != null) {
+                    TestCase copy = cloneTestCase(tc);
+                    mod.getTestCases().add(copy);
                     refreshProjectTree();
-                    selectTreeItem(s);
+                    selectTreeItem(copy);
+                    openOrSelectCaseTab(copy);
                 }
             }
         });
@@ -663,197 +839,338 @@ public class MainViewController {
         MenuItem miDelete = new MenuItem("🗑 Delete Item");
         miDelete.setOnAction(e -> {
             TreeItem<Object> selected = projectTreeView.getSelectionModel().getSelectedItem();
-            if (selected != null && selected.getValue() != null) {
+            if (selected != null && selected.getValue() != null && !(selected.getValue() instanceof String)) {
                 deleteTreeItem(selected.getValue());
                 refreshProjectTree();
             }
         });
 
-        contextMenu.getItems().addAll(miAddCase, miAddStep, new SeparatorMenuItem(), miDelete);
+        contextMenu.getItems().addAll(miAddCase, miAddModule, miRename, miDupCase, new SeparatorMenuItem(), miDelete);
         projectTreeView.setContextMenu(contextMenu);
 
-        sidebar.getChildren().addAll(barHeader, projectTreeView);
+        // 5. Bottom "+ Create" button (Screenshots 1 & 2)
+        Button btnBottomCreate = new Button("+  Create");
+        btnBottomCreate.getStyleClass().add("btn-sidebar-create");
+        btnBottomCreate.setMaxWidth(Double.MAX_VALUE);
+        btnBottomCreate.setOnAction(e -> createAndOpenNewCase());
+
+        sidebar.getChildren().addAll(searchRow, btnSidebarTestReport, casesHeader, projectTreeView, btnBottomCreate);
         return sidebar;
     }
 
+    private void createNewModuleDialog() {
+        TextInputDialog dialog = new TextInputDialog("New Module");
+        dialog.initOwner(primaryStage);
+        dialog.setTitle("New Folder (Module)");
+        dialog.setHeaderText("Create a new test folder / module");
+        dialog.setContentText("Folder Name:");
+        dialog.showAndWait().ifPresent(name -> {
+            if (name != null && !name.trim().isEmpty()) {
+                TestModule m = new TestModule(name.trim());
+                TestCase tc = new TestCase("Case 1");
+                tc.getSteps().add(new TestStep("GET Request", HttpMethod.GET, "https://httpbin.org/get"));
+                m.getTestCases().add(tc);
+                currentProject.getModules().add(m);
+                refreshProjectTree();
+                selectTreeItem(tc);
+                openOrSelectCaseTab(tc);
+            }
+        });
+    }
+
     private Node buildCenterTabs() {
-        centerTabPane = new TabPane();
-        centerTabPane.getStyleClass().add("tab-pane");
+        workspaceTabPane = new TabPane();
+        workspaceTabPane.getStyleClass().add("case-workspace-tabs");
+        workspaceTabPane.setTabClosingPolicy(TabPane.TabClosingPolicy.SELECTED_TAB);
 
-        // Tab 1: Step / Case / Module Editor (Dynamic)
-        tabEditor = new Tab("📝  Test Step Editor");
-        tabEditor.setClosable(false);
-        editorContainer = new StackPane();
-        stepEditorView = buildStepEditorTab();
-        testCaseEditorView = buildTestCaseEditorTab();
-        moduleEditorView = buildModuleEditorTab();
-        editorContainer.getChildren().addAll(stepEditorView, testCaseEditorView, moduleEditorView);
-        tabEditor.setContent(editorContainer);
-        showStepEditor();
+        plusTab = new Tab("+");
+        plusTab.setClosable(false);
+        plusTab.setTooltip(new Tooltip("Create and open a new Test Case tab"));
+        workspaceTabPane.getTabs().add(plusTab);
 
-        // Tab 2: VUser & CSV Config
-        Tab tabVUser = new Tab("👥  VUser & CSV Import");
-        tabVUser.setClosable(false);
-        tabVUser.setContent(buildVUserAndCsvTab());
-
-        // Tab 3: Live Load Monitor
-        Tab tabMonitor = new Tab("📊  Live Monitor");
-        tabMonitor.setClosable(false);
-        tabMonitor.setContent(buildLiveMonitorTab());
-
-        // Tab 4: Summary Report
-        Tab tabSummary = new Tab("📈  Summary Report");
-        tabSummary.setClosable(false);
-        tabSummary.setContent(buildSummaryReportTab());
-
-        centerTabPane.getTabs().addAll(tabEditor, tabVUser, tabMonitor, tabSummary);
-        centerTabPane.getSelectionModel().selectedItemProperty().addListener((obs, oldTab, newTab) -> {
-            if (oldTab == tabVUser) {
-                syncVUserFromForm();
-                autoSaveProjectSilently();
-            } else if (newTab == tabVUser) {
-                loadVUserToForm();
-            } else if (newTab == tabSummary) {
-                if (jmeterSummaryList.isEmpty()) {
-                    refreshSummaryReport();
+        workspaceTabPane.getSelectionModel().selectedItemProperty().addListener((obs, oldTab, newTab) -> {
+            if (editingHostPane != null && (newTab == null || newTab.getContent() != editingHostPane)) {
+                closeEditApiOverlay();
+            }
+            if (btnSidebarTestReport != null) {
+                btnSidebarTestReport.getStyleClass().remove("sidebar-nav-btn-active");
+                if (newTab != null && newTab == globalReportTab) {
+                    btnSidebarTestReport.getStyleClass().add("sidebar-nav-btn-active");
+                }
+            }
+            if (oldTab != null && oldTab.getUserData() instanceof TestCase prevTc) {
+                updateCaseTabTitle(prevTc);
+            }
+            if (newTab == plusTab && !suppressPlusTabCreation) {
+                Platform.runLater(() -> {
+                    if (workspaceTabPane.getSelectionModel().getSelectedItem() == plusTab && !suppressPlusTabCreation) {
+                        createAndOpenNewCase();
+                    }
+                });
+                return;
+            }
+            if (newTab != null && newTab.getUserData() instanceof TestCase tc) {
+                selectedTestCase = tc;
+                selectedTestModule = findModuleContainingCase(tc);
+                updateCaseTabTitle(tc);
+                selectTreeItem(tc);
+                CaseWorkspacePane pane = openCasePanes.get(tc.getId());
+                if (pane != null) {
+                    pane.refreshEnvironmentAndDataCombos();
+                    pane.updateRunButtonState();
                 }
             }
         });
-        return centerTabPane;
+
+        return workspaceTabPane;
     }
 
-    private void showStepEditor() {
-        if (stepEditorView != null) {
-            stepEditorView.setVisible(true);
-            stepEditorView.setManaged(true);
+    private void selectCaseFromSidebar(TestCase tc) {
+        if (tc == null || workspaceTabPane == null) return;
+        if (editingHostPane != null) {
+            syncCurrentStepTablesToModel();
         }
-        if (testCaseEditorView != null) {
-            testCaseEditorView.setVisible(false);
-            testCaseEditorView.setManaged(false);
-        }
-        if (moduleEditorView != null) {
-            moduleEditorView.setVisible(false);
-            moduleEditorView.setManaged(false);
-        }
-        if (tabEditor != null) tabEditor.setText("📝  Test Step Editor");
-    }
-
-    private void showTestCaseEditor() {
-        if (stepEditorView != null) {
-            stepEditorView.setVisible(false);
-            stepEditorView.setManaged(false);
-        }
-        if (testCaseEditorView != null) {
-            testCaseEditorView.setVisible(true);
-            testCaseEditorView.setManaged(true);
-        }
-        if (moduleEditorView != null) {
-            moduleEditorView.setVisible(false);
-            moduleEditorView.setManaged(false);
-        }
-        if (tabEditor != null) tabEditor.setText("📋  Test Case Editor");
-    }
-
-    private void showModuleEditor() {
-        if (stepEditorView != null) {
-            stepEditorView.setVisible(false);
-            stepEditorView.setManaged(false);
-        }
-        if (testCaseEditorView != null) {
-            testCaseEditorView.setVisible(false);
-            testCaseEditorView.setManaged(false);
-        }
-        if (moduleEditorView != null) {
-            moduleEditorView.setVisible(true);
-            moduleEditorView.setManaged(true);
-        }
-        if (tabEditor != null) tabEditor.setText("📁  Module Editor");
-    }
-
-    private Node buildStepEditorTab() {
-        VBox container = new VBox(12);
-        container.setPadding(new Insets(14));
-
-        // Breadcrumb flow row
-        HBox navRow = new HBox(8);
-        navRow.setAlignment(Pos.CENTER_LEFT);
-        navRow.setStyle("-fx-background-color: #1a1e2b; -fx-padding: 6 10; -fx-background-radius: 4; -fx-border-color: #2b3348; -fx-border-radius: 4;");
-        Label lblNav = new Label("🧭 Flow:");
-        lblNav.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 11px; -fx-font-weight: bold;");
-        btnStepParentCase = new Button("📋 Test Case");
-        btnStepParentCase.getStyleClass().add("btn-action-small");
-        btnStepParentCase.setStyle("-fx-font-size: 11px; -fx-padding: 3 8;");
-        btnStepParentCase.setOnAction(e -> {
-            if (selectedTestCase != null) {
-                selectTreeItem(selectedTestCase);
+        CaseWorkspacePane pane = openOrSelectCaseTab(tc);
+        if (pane != null) {
+            boolean thisCaseRunning = tc.getId().equals(runningCaseId) && jmeterManager.isRunning();
+            if (pane.hasOverlay() && !thisCaseRunning) {
+                pane.closeOverlay();
             }
+            if (!pane.isStepsSubTabActive() && !thisCaseRunning) {
+                pane.switchToSubTab("STEPS");
+            } else {
+                pane.ensureStepsSynced();
+            }
+        }
+    }
+
+    private void openInitialCaseTab() {
+        if (currentProject == null || currentProject.getModules() == null) return;
+        for (TestModule mod : currentProject.getModules()) {
+            if (mod.getTestCases() != null && !mod.getTestCases().isEmpty()) {
+                TestCase first = mod.getTestCases().get(0);
+                openOrSelectCaseTab(first);
+                selectTreeItem(first);
+                return;
+            }
+        }
+    }
+
+    private void createAndOpenNewCase() {
+        if (currentProject == null) return;
+        TestModule targetModule = selectedTestModule;
+        if (targetModule == null || !currentProject.getModules().contains(targetModule)) {
+            if (currentProject.getModules().isEmpty()) {
+                targetModule = new TestModule("Default Module");
+                currentProject.getModules().add(targetModule);
+            } else {
+                targetModule = currentProject.getModules().get(0);
+            }
+        }
+        int nextNum = targetModule.getTestCases().size() + 1;
+        TestCase tc = new TestCase("New Case " + nextNum);
+        tc.getSteps().add(new TestStep("GET Request", HttpMethod.GET, "https://httpbin.org/get"));
+        targetModule.getTestCases().add(tc);
+        refreshProjectTree();
+        openOrSelectCaseTab(tc);
+        selectTreeItem(tc);
+    }
+
+    private void selectAdjacentTabBeforeClose(Tab closingTab) {
+        if (workspaceTabPane == null || closingTab == null) return;
+        suppressPlusTabCreation = true;
+        try {
+            List<Tab> tabs = workspaceTabPane.getTabs();
+            int idx = tabs.indexOf(closingTab);
+            Tab fallback = null;
+            for (int i = idx - 1; i >= 0; i--) {
+                if (tabs.get(i) != plusTab && tabs.get(i) != closingTab) {
+                    fallback = tabs.get(i);
+                    break;
+                }
+            }
+            if (fallback == null) {
+                for (int i = idx + 1; i < tabs.size(); i++) {
+                    if (tabs.get(i) != plusTab && tabs.get(i) != closingTab) {
+                        fallback = tabs.get(i);
+                        break;
+                    }
+                }
+            }
+            if (fallback != null) {
+                workspaceTabPane.getSelectionModel().select(fallback);
+            }
+        } finally {
+            Platform.runLater(() -> suppressPlusTabCreation = false);
+        }
+    }
+
+    private CaseWorkspacePane openOrSelectCaseTab(TestCase tc) {
+        if (tc == null || workspaceTabPane == null) return null;
+        selectedTestCase = tc;
+        selectedTestModule = findModuleContainingCase(tc);
+
+        Tab existingTab = openCaseTabs.get(tc.getId());
+        if (existingTab != null && workspaceTabPane.getTabs().contains(existingTab)) {
+            boolean prevSuppress = suppressPlusTabCreation;
+            suppressPlusTabCreation = true;
+            try {
+                workspaceTabPane.getSelectionModel().select(existingTab);
+            } finally {
+                suppressPlusTabCreation = prevSuppress;
+            }
+            return openCasePanes.get(tc.getId());
+        }
+
+        Tab tab = new Tab();
+        tab.setClosable(true);
+        tab.setUserData(tc);
+        openCaseTabs.put(tc.getId(), tab);
+
+        CaseWorkspacePane pane = new CaseWorkspacePane(
+                primaryStage,
+                tc,
+                () -> currentProject.getEnvironments(),
+                () -> currentProject.getActiveEnvironment(),
+                this::showEnvironmentDialog,
+                (c, step) -> openEditApiOverlay(c, step),
+                this::openImportCurlForCase,
+                this::startCaseRun,
+                this::stopLoadTest,
+                () -> runningCaseId != null && jmeterManager.isRunning(),
+                () -> runningCaseId,
+                (entry, showCharts) -> openReportViewerForEntry(entry, openCasePanes.get(tc.getId()), showCharts),
+                () -> {
+                    updateCaseTabTitle(tc);
+                    if (projectTreeView != null) {
+                        projectTreeView.refresh();
+                    }
+                },
+                this::handleSaveProject
+        );
+
+        tab.setContent(pane);
+        tab.setOnCloseRequest(e -> selectAdjacentTabBeforeClose(tab));
+        tab.setOnClosed(e -> {
+            openCaseTabs.remove(tc.getId());
+            openCasePanes.remove(tc.getId());
         });
-        Label lblArrow = new Label("➔");
-        lblArrow.setStyle("-fx-text-fill: #64748b; -fx-font-size: 11px;");
-        lblStepCurrentBadge = new Label("Step");
-        lblStepCurrentBadge.setStyle("-fx-text-fill: #38bdf8; -fx-font-size: 11px; -fx-font-weight: bold;");
-        navRow.getChildren().addAll(lblNav, btnStepParentCase, lblArrow, lblStepCurrentBadge);
 
-        // Step Name & Enable row
-        HBox topRow = new HBox(10);
-        topRow.setAlignment(Pos.CENTER_LEFT);
+        openCasePanes.put(tc.getId(), pane);
 
-        txtStepName = new TextField();
-        txtStepName.setPromptText("Step Name (e.g. User Login)");
-        HBox.setHgrow(txtStepName, Priority.ALWAYS);
-        txtStepName.textProperty().addListener((obs, o, n) -> {
+        boolean prevSuppress = suppressPlusTabCreation;
+        suppressPlusTabCreation = true;
+        try {
+            int plusIdx = workspaceTabPane.getTabs().indexOf(plusTab);
+            if (plusIdx >= 0) {
+                workspaceTabPane.getTabs().add(plusIdx, tab);
+            } else {
+                workspaceTabPane.getTabs().add(tab);
+            }
+            workspaceTabPane.getSelectionModel().select(tab);
+        } finally {
+            suppressPlusTabCreation = prevSuppress;
+        }
+        updateCaseTabTitle(tc);
+        return pane;
+    }
+
+    private void updateCaseTabTitle(TestCase tc) {
+        if (tc == null) return;
+        Tab tab = openCaseTabs.get(tc.getId());
+        if (tab == null) return;
+        boolean isSelected = workspaceTabPane != null && workspaceTabPane.getSelectionModel().getSelectedItem() == tab;
+        Label lblName = new Label("📑 " + tc.getName());
+        lblName.setStyle("-fx-text-fill: " + (isSelected ? "#ffffff" : "#94a3b8") + "; -fx-font-size: 12.5px; -fx-font-weight: bold;");
+        Circle dot = new Circle(3.5);
+        boolean isRunning = tc.getId().equals(runningCaseId);
+        dot.setFill(Color.web(isRunning ? "#ef4444" : "#8b5cf6"));
+        dot.setVisible(isRunning);
+        HBox box = new HBox(6, lblName, dot);
+        box.setAlignment(Pos.CENTER_LEFT);
+        tab.setGraphic(box);
+        tab.setText(null);
+    }
+
+    private void openGlobalReportTab() {
+        if (workspaceTabPane == null) return;
+        if (globalReportPane == null) {
+            globalReportPane = new CaseReportPane(null, (entry, showCharts) -> openReportViewerForEntry(entry, null, showCharts));
+        }
+        if (globalReportTab == null) {
+            globalReportTab = new Tab("📋  Test Report");
+            globalReportTab.setClosable(true);
+            globalReportTab.setContent(globalReportPane);
+            globalReportTab.setOnCloseRequest(e -> selectAdjacentTabBeforeClose(globalReportTab));
+        }
+        suppressPlusTabCreation = true;
+        try {
+            if (!workspaceTabPane.getTabs().contains(globalReportTab)) {
+                int plusIdx = workspaceTabPane.getTabs().indexOf(plusTab);
+                if (plusIdx >= 0) workspaceTabPane.getTabs().add(plusIdx, globalReportTab);
+                else workspaceTabPane.getTabs().add(globalReportTab);
+            }
+            workspaceTabPane.getSelectionModel().select(globalReportTab);
+        } finally {
+            Platform.runLater(() -> suppressPlusTabCreation = false);
+        }
+        globalReportPane.reloadReportsAsync();
+    }
+
+    private void refreshAllCaseRunButtonStates() {
+        for (CaseWorkspacePane pane : openCasePanes.values()) {
+            pane.updateRunButtonState();
+        }
+        for (Tab tab : openCaseTabs.values()) {
+            if (tab.getUserData() instanceof TestCase tc) {
+                updateCaseTabTitle(tc);
+            }
+        }
+        if (projectTreeView != null) {
+            projectTreeView.refresh();
+        }
+    }
+
+    private void refreshAllCaseEnvAndData() {
+        for (CaseWorkspacePane pane : openCasePanes.values()) {
+            pane.refreshEnvironmentAndDataCombos();
+        }
+    }
+
+    private void refreshAllCaseReports() {
+        for (CaseWorkspacePane pane : openCasePanes.values()) {
+            pane.refreshReportsIfLoaded();
+        }
+        if (globalReportPane != null) {
+            globalReportPane.reloadReportsAsync();
+        }
+    }
+
+    private void buildEditApiOverlay() {
+        editApiOverlay = new BorderPane();
+        editApiOverlay.getStyleClass().add("overlay-drawer-pane");
+
+        // Top Bar: × Edit API   |   Get Latest Data   Import cURL   [Save]
+        HBox topBar = new HBox(10);
+        topBar.getStyleClass().add("overlay-top-bar");
+        topBar.setAlignment(Pos.CENTER_LEFT);
+
+        Button btnClose = new Button("✕  Edit API");
+        btnClose.getStyleClass().add("overlay-close-btn");
+        btnClose.setOnAction(e -> closeEditApiOverlay());
+
+        lblEditStepBreadcrumb = new Label("");
+        lblEditStepBreadcrumb.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 12px;");
+
+        Region sp = new Region();
+        HBox.setHgrow(sp, Priority.ALWAYS);
+
+        Button btnGetLatest = new Button("Get Latest Data");
+        btnGetLatest.getStyleClass().add("btn-secondary");
+        btnGetLatest.setOnAction(e -> {
             if (selectedStep != null) {
-                selectedStep.setName(n);
-                projectTreeView.refresh();
-            }
-        });
-
-        chkStepEnabled = new CheckBox("Enabled");
-        chkStepEnabled.setSelected(true);
-        chkStepEnabled.selectedProperty().addListener((obs, o, n) -> {
-            if (selectedStep != null) selectedStep.setEnabled(n);
-        });
-
-        Label lblDelay = new Label("Think Time (ms):");
-        txtDelayMs = new TextField("0");
-        txtDelayMs.setPrefWidth(70);
-        txtDelayMs.textProperty().addListener((obs, o, n) -> {
-            if (selectedStep != null) {
-                try {
-                    selectedStep.setDelayMs(Long.parseLong(n.trim()));
-                } catch (Exception ignored) {}
-            }
-        });
-
-        topRow.getChildren().addAll(new Label("Step:"), txtStepName, chkStepEnabled, lblDelay, txtDelayMs);
-
-        // HTTP URL & Method Row
-        HBox urlRow = new HBox(8);
-        urlRow.setAlignment(Pos.CENTER_LEFT);
-
-        cmbMethod = new ComboBox<>(FXCollections.observableArrayList(HttpMethod.values()));
-        cmbMethod.setValue(HttpMethod.GET);
-        cmbMethod.valueProperty().addListener((obs, o, n) -> {
-            if (selectedStep != null && n != null) {
-                selectedStep.getRequest().setMethod(n);
-                projectTreeView.refresh();
-            }
-        });
-
-        lblBaseUrlBadge = new Label();
-        lblBaseUrlBadge.setStyle("-fx-background-color: #1e293b; -fx-text-fill: #60a5fa; " +
-                "-fx-padding: 6 10; -fx-border-color: #3b82f6; -fx-border-radius: 4; " +
-                "-fx-background-radius: 4; -fx-font-size: 12px; -fx-font-weight: bold; -fx-cursor: hand;");
-        lblBaseUrlBadge.setOnMouseClicked(e -> showEnvironmentDialog());
-        updateEnvironmentButtonText();
-
-        txtUrl = new TextField();
-        txtUrl.setPromptText("Path (e.g. /api/home) or full URL (supports ${var})");
-        HBox.setHgrow(txtUrl, Priority.ALWAYS);
-        txtUrl.textProperty().addListener((obs, o, n) -> {
-            if (selectedStep != null) {
-                selectedStep.getRequest().setUrl(n);
-                syncPathVariablesFromUrl(n);
+                loadStepToEditor(selectedStep);
+                updateEditApiTabBadges();
             }
         });
 
@@ -861,842 +1178,353 @@ public class MainViewController {
         btnImportCurl.getStyleClass().add("btn-secondary");
         btnImportCurl.setOnAction(e -> showCurlImportDialog());
 
-        Button btnTestRequest = new Button("Test Request");
-        btnTestRequest.getStyleClass().add("btn-action-small");
-        btnTestRequest.setOnAction(e -> testSelectedRequest(btnTestRequest));
-
-        Button btnSaveStep = new Button("💾 Save Step");
-        btnSaveStep.getStyleClass().add("btn-secondary");
-        btnSaveStep.setOnAction(e -> {
+        btnSaveEditApi = new Button("Save");
+        btnSaveEditApi.getStyleClass().add("btn-purple");
+        btnSaveEditApi.setOnAction(e -> {
             syncCurrentStepTablesToModel();
+            if (editingHostPane != null) editingHostPane.refreshAll();
+            if (selectedTestCase != null) updateCaseTabTitle(selectedTestCase);
             try {
                 ProjectStorage.saveSystemProject(currentProject);
-            } catch (Exception ignored) {}
-            showAlert(Alert.AlertType.INFORMATION, "Step Saved", "บันทึกข้อมูล Step เรียบร้อยแล้ว");
+                btnSaveEditApi.setText("✓ Saved");
+                PauseTransition pt = new PauseTransition(Duration.millis(1200));
+                pt.setOnFinished(ev -> btnSaveEditApi.setText("Save"));
+                pt.play();
+            } catch (Exception ex) {
+                showAlert(Alert.AlertType.ERROR, "Save Failed", ex.getMessage());
+            }
         });
 
-        urlRow.getChildren().addAll(cmbMethod, lblBaseUrlBadge, txtUrl, btnImportCurl, btnTestRequest, btnSaveStep);
+        topBar.getChildren().addAll(btnClose, lblEditStepBreadcrumb, sp, btnGetLatest, btnImportCurl, btnSaveEditApi);
+        editApiOverlay.setTop(topBar);
 
-        // Sub Tabs for Step details
-        TabPane stepSubTabs = new TabPane();
-        VBox.setVgrow(stepSubTabs, Priority.ALWAYS);
+        // Center Content: Step Title Row + URL/Method/Send Row + SplitPane(Request Tabs, Inline Response)
+        VBox centerBox = new VBox(10);
+        centerBox.setPadding(new Insets(12, 18, 12, 18));
 
-        // Headers Tab
-        Tab tabHeaders = new Tab("Headers");
-        tabHeaders.setClosable(false);
-        tabHeaders.setContent(buildHeadersView());
+        HBox stepMetaRow = new HBox(10);
+        stepMetaRow.setAlignment(Pos.CENTER_LEFT);
 
-        // Params Tab
-        Tab tabParams = new Tab("Params");
-        tabParams.setClosable(false);
-        tabParams.setContent(buildParamsView());
+        txtStepName = new TextField();
+        txtStepName.setPromptText("Step Name (e.g. test-login)");
+        txtStepName.setStyle("-fx-font-size: 14px; -fx-font-weight: bold;");
+        HBox.setHgrow(txtStepName, Priority.ALWAYS);
+        txtStepName.textProperty().addListener((obs, o, n) -> {
+            if (selectedStep != null && n != null) {
+                selectedStep.setName(n);
+                if (editingHostPane != null) editingHostPane.refreshStepsCards();
+            }
+        });
 
-        // Path Tab (EchoAPI / Postman Path Variables)
+        chkStepEnabled = new CheckBox("Enabled");
+        chkStepEnabled.setSelected(true);
+        chkStepEnabled.selectedProperty().addListener((obs, o, n) -> {
+            if (selectedStep != null) {
+                selectedStep.setEnabled(n);
+                if (editingHostPane != null) editingHostPane.refreshStepsCards();
+            }
+        });
+
+        Label lblDelay = new Label("Think (ms):");
+        lblDelay.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 11.5px;");
+        txtDelayMs = new TextField("0");
+        txtDelayMs.setPrefWidth(68);
+        txtDelayMs.textProperty().addListener((obs, o, n) -> {
+            if (selectedStep != null) {
+                try { selectedStep.setDelayMs(Long.parseLong(n.trim())); } catch (Exception ignored) {}
+            }
+        });
+
+        Label lblTimeout = new Label("Timeout (ms):");
+        lblTimeout.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 11.5px;");
+        txtTimeoutMs = new TextField("10000");
+        txtTimeoutMs.setPrefWidth(78);
+        txtTimeoutMs.textProperty().addListener((obs, o, n) -> {
+            if (selectedStep != null) {
+                try {
+                    int t = Integer.parseInt(n.trim());
+                    if (t > 0) selectedStep.getRequest().setTimeoutMs(t);
+                } catch (Exception ignored) {}
+            }
+        });
+
+        stepMetaRow.getChildren().addAll(txtStepName, chkStepEnabled, lblDelay, txtDelayMs, lblTimeout, txtTimeoutMs);
+
+        // URL Row matching Screenshot 3: [POST v] [https://dev-... badge] [/api/auth/test-login] [Send]
+        HBox urlRow = new HBox(8);
+        urlRow.setAlignment(Pos.CENTER_LEFT);
+        urlRow.setStyle("-fx-background-color: #181c28; -fx-border-color: #283046; -fx-border-radius: 7; -fx-background-radius: 7; -fx-padding: 5 8;");
+
+        cmbMethod = new ComboBox<>(FXCollections.observableArrayList(HttpMethod.values()));
+        cmbMethod.setValue(HttpMethod.GET);
+        cmbMethod.setPrefWidth(95);
+        cmbMethod.valueProperty().addListener((obs, o, n) -> {
+            if (selectedStep != null && n != null) {
+                selectedStep.getRequest().setMethod(n);
+                if (editingHostPane != null) editingHostPane.refreshStepsCards();
+            }
+        });
+
+        lblBaseUrlBadge = new Label();
+        lblBaseUrlBadge.setStyle("-fx-background-color: #1f2536; -fx-text-fill: #94a3b8; " +
+                "-fx-padding: 5 10; -fx-border-color: #2e364f; -fx-border-radius: 5; " +
+                "-fx-background-radius: 5; -fx-font-size: 12px; -fx-cursor: hand;");
+        lblBaseUrlBadge.setOnMouseClicked(e -> showEnvironmentDialog());
+
+        txtUrl = new TextField();
+        txtUrl.setPromptText("/api/path or full URL (supports ${var}, :pathParam)");
+        HBox.setHgrow(txtUrl, Priority.ALWAYS);
+        txtUrl.textProperty().addListener((obs, o, n) -> {
+            if (selectedStep != null) {
+                selectedStep.getRequest().setUrl(n);
+                syncPathVariablesFromUrl(n);
+                if (isLikelyDownloadUrl(n) && selectedStep.getRequest().getTimeoutMs() <= 10000) {
+                    selectedStep.getRequest().setTimeoutMs(600000);
+                    if (txtTimeoutMs != null) txtTimeoutMs.setText("600000");
+                }
+                if (editingHostPane != null) editingHostPane.refreshStepsCards();
+            }
+        });
+
+        btnSendApi = new Button("Send");
+        btnSendApi.getStyleClass().add("btn-purple");
+        btnSendApi.setOnAction(e -> testSelectedRequest(btnSendApi));
+
+        urlRow.getChildren().addAll(cmbMethod, lblBaseUrlBadge, txtUrl, btnSendApi);
+
+        // Request Tabs
+        TabPane reqTabs = new TabPane();
+        tabEditHeaders = new Tab("Headers");
+        tabEditHeaders.setClosable(false);
+        tabEditHeaders.setContent(buildHeadersView());
+
+        tabEditParams = new Tab("Params");
+        tabEditParams.setClosable(false);
+        tabEditParams.setContent(buildParamsView());
+
         tabPath = new Tab("Path");
         tabPath.setClosable(false);
         tabPath.setContent(buildPathVariablesView());
 
-        // Body Tab
-        Tab tabBody = new Tab("Body");
-        tabBody.setClosable(false);
-        tabBody.setContent(buildBodyView());
+        tabEditBody = new Tab("Body");
+        tabEditBody.setClosable(false);
+        tabEditBody.setContent(buildBodyView());
 
-        // Extractors Tab (EchoAPI feature)
-        Tab tabExtract = new Tab("Extractors (Chaining)");
-        tabExtract.setClosable(false);
-        tabExtract.setContent(buildExtractorsView());
+        tabEditExtractors = new Tab("Extractors");
+        tabEditExtractors.setClosable(false);
+        tabEditExtractors.setContent(buildExtractorsView());
 
-        Tab tabPostScript = new Tab("Post Script (Variables)");
-        tabPostScript.setClosable(false);
-        tabPostScript.setContent(buildPostScriptView());
+        tabEditPostScript = new Tab("Post-response");
+        tabEditPostScript.setClosable(false);
+        tabEditPostScript.setContent(buildPostScriptView());
 
-        // Assertions Tab
-        Tab tabAssert = new Tab("Assertions");
-        tabAssert.setClosable(false);
-        tabAssert.setContent(buildAssertionsView());
+        tabEditAssertions = new Tab("Assertions");
+        tabEditAssertions.setClosable(false);
+        tabEditAssertions.setContent(buildAssertionsView());
 
-        stepSubTabs.getTabs().addAll(tabHeaders, tabParams, tabPath, tabBody, tabExtract, tabPostScript, tabAssert);
+        reqTabs.getTabs().addAll(tabEditHeaders, tabEditParams, tabPath, tabEditBody, tabEditExtractors, tabEditPostScript, tabEditAssertions);
 
-        container.getChildren().addAll(navRow, topRow, urlRow, stepSubTabs);
-        return container;
+        // Inline Response Panel (Screenshot 3 bottom half)
+        VBox responsePane = new VBox(8);
+        responsePane.setStyle("-fx-background-color: #161924; -fx-border-color: #252b3d; -fx-border-radius: 8; -fx-background-radius: 8; -fx-padding: 10 12;");
+
+        HBox respBar = new HBox(10);
+        respBar.setAlignment(Pos.CENTER_LEFT);
+        Label lblRespTitle = new Label("Response");
+        lblRespTitle.setStyle("-fx-text-fill: #e2e8f0; -fx-font-weight: bold; -fx-font-size: 13px;");
+
+        lblEditRespStatusBadge = new Label();
+        lblEditRespStatusBadge.setVisible(false);
+        lblEditRespStatusBadge.setManaged(false);
+
+        lblEditResponseMeta = new Label("");
+        lblEditResponseMeta.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 12px;");
+
+        Region rSp = new Region();
+        HBox.setHgrow(rSp, Priority.ALWAYS);
+
+        btnEditCopyCurl = new Button("⚡ Copy cURL");
+        btnEditCopyCurl.getStyleClass().add("btn-secondary");
+        btnEditCopyCurl.setVisible(false);
+        btnEditCopyCurl.setManaged(false);
+        btnEditCopyCurl.setOnAction(e -> copyToClipboard(lastEditCurlCommand, btnEditCopyCurl, "⚡ Copy cURL", "✓ Copied!"));
+
+        respBar.getChildren().addAll(lblRespTitle, lblEditRespStatusBadge, lblEditResponseMeta, rSp, btnEditCopyCurl);
+
+        editResponseEmptyBox = new VBox(8);
+        editResponseEmptyBox.setAlignment(Pos.CENTER);
+        VBox.setVgrow(editResponseEmptyBox, Priority.ALWAYS);
+        Label emptyIcon = new Label("🌐");
+        emptyIcon.setStyle("-fx-font-size: 32px; -fx-text-fill: #475569;");
+        Label emptyHint = new Label("Enter the URL and click 'Send' to get a response.");
+        emptyHint.setStyle("-fx-text-fill: #64748b; -fx-font-size: 12.5px;");
+        editResponseEmptyBox.getChildren().addAll(emptyIcon, emptyHint);
+
+        editResponseTabs = new TabPane();
+        VBox.setVgrow(editResponseTabs, Priority.ALWAYS);
+        editResponseTabs.setVisible(false);
+        editResponseTabs.setManaged(false);
+
+        editRespBodyHolder = new StackPane();
+        Tab tRespBody = new Tab("Response");
+        tRespBody.setClosable(false);
+        tRespBody.setContent(editRespBodyHolder);
+
+        editRespHeadersHolder = new StackPane();
+        Tab tRespHeaders = new Tab("Headers");
+        tRespHeaders.setClosable(false);
+        tRespHeaders.setContent(editRespHeadersHolder);
+
+        editRespCookiesHolder = new StackPane();
+        Tab tRespCookies = new Tab("Cookie");
+        tRespCookies.setClosable(false);
+        tRespCookies.setContent(editRespCookiesHolder);
+
+        txtEditActualRequest = createDetailTextArea("");
+        Tab tActualReq = new Tab("Actual Request");
+        tActualReq.setClosable(false);
+        tActualReq.setContent(txtEditActualRequest);
+
+        editResponseTabs.getTabs().addAll(tRespBody, tRespHeaders, tRespCookies, tActualReq);
+
+        StackPane respContentStack = new StackPane(editResponseEmptyBox, editResponseTabs);
+        VBox.setVgrow(respContentStack, Priority.ALWAYS);
+        responsePane.getChildren().addAll(respBar, respContentStack);
+
+        SplitPane split = new SplitPane(reqTabs, responsePane);
+        split.setOrientation(Orientation.VERTICAL);
+        split.setDividerPositions(0.52);
+        VBox.setVgrow(split, Priority.ALWAYS);
+
+        centerBox.getChildren().addAll(stepMetaRow, urlRow, split);
+        editApiOverlay.setCenter(centerBox);
     }
 
-    private Node buildTestCaseEditorTab() {
-        VBox container = new VBox(12);
-        container.setPadding(new Insets(14));
-
-        // Header Row: Badge, Module, Case Name, Enabled, Actions
-        HBox headerRow = new HBox(10);
-        headerRow.setAlignment(Pos.CENTER_LEFT);
-
-        Label badgeCase = new Label("📋 TEST CASE");
-        badgeCase.setStyle("-fx-background-color: #2e1065; -fx-text-fill: #c084fc; -fx-padding: 5 10; " +
-                "-fx-background-radius: 4; -fx-border-color: #7c3aed; -fx-border-radius: 4; " +
-                "-fx-font-size: 11px; -fx-font-weight: bold;");
-
-        lblCaseModuleBadge = new Label("📁 Module");
-        lblCaseModuleBadge.setStyle("-fx-background-color: #1e293b; -fx-text-fill: #38bdf8; -fx-padding: 5 10; " +
-                "-fx-background-radius: 4; -fx-border-color: #0284c7; -fx-border-radius: 4; " +
-                "-fx-font-size: 11px; -fx-font-weight: bold; -fx-cursor: hand;");
-        lblCaseModuleBadge.setOnMouseClicked(e -> {
-            if (selectedTestModule != null) {
-                selectTreeItem(selectedTestModule);
-            }
-        });
-
-        txtCaseName = new TextField();
-        txtCaseName.setPromptText("Test Case Name (e.g. User Login & Token Extraction)");
-        HBox.setHgrow(txtCaseName, Priority.ALWAYS);
-        txtCaseName.textProperty().addListener((obs, o, n) -> {
-            if (selectedTestCase != null) {
-                selectedTestCase.setName(n);
-                projectTreeView.refresh();
-            }
-        });
-
-        chkCaseEnabled = new CheckBox("Enabled");
-        chkCaseEnabled.setSelected(true);
-        chkCaseEnabled.selectedProperty().addListener((obs, o, n) -> {
-            if (selectedTestCase != null) {
-                selectedTestCase.setEnabled(n);
-                projectTreeView.refresh();
-            }
-        });
-
-        Button btnAddStep = new Button("+ Add Step");
-        btnAddStep.getStyleClass().add("btn-action-small");
-        btnAddStep.setOnAction(e -> {
-            if (selectedTestCase != null) {
-                TestStep s = new TestStep("GET Request", HttpMethod.GET, "https://httpbin.org/get");
-                selectedTestCase.getSteps().add(s);
-                caseStepsList.setAll(selectedTestCase.getSteps());
-                refreshProjectTree();
-                updateCaseSummary(selectedTestCase);
-                selectTreeItem(s);
-            }
-        });
-
-        Button btnImportCurlCase = new Button("Import cURL");
-        btnImportCurlCase.getStyleClass().add("btn-secondary");
-        btnImportCurlCase.setOnAction(e -> showCurlImportDialogForCase());
-
-        Button btnSaveCase = new Button("💾 Save Case");
-        btnSaveCase.getStyleClass().add("btn-secondary");
-        btnSaveCase.setOnAction(e -> {
-            try {
-                ProjectStorage.saveSystemProject(currentProject);
-                showAlert(Alert.AlertType.INFORMATION, "Case Saved", "บันทึกข้อมูล Test Case เรียบร้อยแล้ว");
-            } catch (Exception ex) {
-                showAlert(Alert.AlertType.ERROR, "Save Failed", ex.getMessage());
-            }
-        });
-
-        headerRow.getChildren().addAll(badgeCase, lblCaseModuleBadge, new Label("Case:"), txtCaseName, chkCaseEnabled, btnAddStep, btnImportCurlCase, btnSaveCase);
-
-        // Description row
-        HBox descRow = new HBox(10);
-        descRow.setAlignment(Pos.CENTER_LEFT);
-        Label lblDesc = new Label("Description:");
-        txtCaseDesc = new TextArea();
-        txtCaseDesc.setPromptText("Optional description or user story for this test case");
-        txtCaseDesc.setPrefRowCount(2);
-        HBox.setHgrow(txtCaseDesc, Priority.ALWAYS);
-        txtCaseDesc.textProperty().addListener((obs, o, n) -> {
-            if (selectedTestCase != null) {
-                selectedTestCase.setDescription(n);
-            }
-        });
-        descRow.getChildren().addAll(lblDesc, txtCaseDesc);
-
-        // Steps Title & Stats
-        HBox stepsHeader = new HBox(12);
-        stepsHeader.setAlignment(Pos.CENTER_LEFT);
-        Label lblStepsTitle = new Label("Test Steps in this Case:");
-        lblStepsTitle.setStyle("-fx-font-weight: bold; -fx-text-fill: #e2e8f0; -fx-font-size: 13px;");
-        Region spacer = new Region();
-        HBox.setHgrow(spacer, Priority.ALWAYS);
-        lblCaseSummary = new Label("Steps: 0 (0 enabled)");
-        lblCaseSummary.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 12px;");
-        stepsHeader.getChildren().addAll(lblStepsTitle, spacer, lblCaseSummary);
-
-        // Table of Steps
-        tblCaseSteps = new TableView<>();
-        tblCaseSteps.getStyleClass().add("table-view");
-        tblCaseSteps.setItems(caseStepsList);
-        VBox.setVgrow(tblCaseSteps, Priority.ALWAYS);
-
-        TableColumn<TestStep, Number> colIndex = new TableColumn<>("#");
-        colIndex.setPrefWidth(45);
-        colIndex.setCellValueFactory(cellData -> new SimpleIntegerProperty(
-                caseStepsList.indexOf(cellData.getValue()) + 1));
-        colIndex.setStyle("-fx-alignment: CENTER;");
-
-        TableColumn<TestStep, Boolean> colEn = new TableColumn<>("En");
-        colEn.setPrefWidth(50);
-        colEn.setCellValueFactory(cellData -> {
-            SimpleBooleanProperty prop = new SimpleBooleanProperty(cellData.getValue().isEnabled());
-            prop.addListener((obs, o, n) -> {
-                cellData.getValue().setEnabled(n);
-                projectTreeView.refresh();
-                if (selectedTestCase != null) updateCaseSummary(selectedTestCase);
-            });
-            return prop;
-        });
-        colEn.setCellFactory(CheckBoxTableCell.forTableColumn(colEn));
-        colEn.setStyle("-fx-alignment: CENTER;");
-
-        TableColumn<TestStep, String> colMethod = new TableColumn<>("Method");
-        colMethod.setPrefWidth(80);
-        colMethod.setCellValueFactory(cellData -> new SimpleStringProperty(
-                cellData.getValue().getRequest() != null && cellData.getValue().getRequest().getMethod() != null
-                        ? cellData.getValue().getRequest().getMethod().name() : "GET"));
-        colMethod.setCellFactory(column -> new TableCell<>() {
-            @Override
-            protected void updateItem(String method, boolean empty) {
-                super.updateItem(method, empty);
-                if (empty || method == null) {
-                    setText(null);
-                    setGraphic(null);
-                } else {
-                    Label badge = new Label(method);
-                    String color = switch (method.toUpperCase()) {
-                        case "GET" -> "#10b981";
-                        case "POST" -> "#3b82f6";
-                        case "PUT" -> "#f59e0b";
-                        case "DELETE" -> "#ef4444";
-                        case "PATCH" -> "#8b5cf6";
-                        default -> "#94a3b8";
-                    };
-                    badge.setStyle("-fx-background-color: transparent; -fx-text-fill: " + color + "; " +
-                            "-fx-border-color: " + color + "; -fx-border-radius: 3; -fx-padding: 2 6; " +
-                            "-fx-font-weight: bold; -fx-font-size: 10px;");
-                    setGraphic(badge);
-                    setContentDisplay(ContentDisplay.GRAPHIC_ONLY);
-                    setAlignment(Pos.CENTER);
-                }
-            }
-        });
-
-        TableColumn<TestStep, String> colName = new TableColumn<>("Step Name");
-        colName.setPrefWidth(220);
-        colName.setCellValueFactory(cellData -> new SimpleStringProperty(cellData.getValue().getName()));
-        colName.setCellFactory(TextFieldTableCell.forTableColumn());
-        colName.setOnEditCommit(e -> {
-            e.getRowValue().setName(e.getNewValue());
-            projectTreeView.refresh();
-        });
-
-        TableColumn<TestStep, String> colUrl = new TableColumn<>("URL / Endpoint");
-        colUrl.setPrefWidth(280);
-        colUrl.setCellValueFactory(cellData -> new SimpleStringProperty(
-                cellData.getValue().getRequest() != null ? cellData.getValue().getRequest().getUrl() : ""));
-
-        TableColumn<TestStep, String> colDelay = new TableColumn<>("Think Time");
-        colDelay.setPrefWidth(90);
-        colDelay.setCellValueFactory(cellData -> new SimpleStringProperty(cellData.getValue().getDelayMs() + " ms"));
-        colDelay.setStyle("-fx-alignment: CENTER;");
-
-        TableColumn<TestStep, String> colExt = new TableColumn<>("Extractors");
-        colExt.setPrefWidth(85);
-        colExt.setCellValueFactory(cellData -> {
-            int count = cellData.getValue().getExtractors() != null ? cellData.getValue().getExtractors().size() : 0;
-            return new SimpleStringProperty(count > 0 ? count + " var(s)" : "-");
-        });
-        colExt.setStyle("-fx-alignment: CENTER;");
-
-        TableColumn<TestStep, String> colAssert = new TableColumn<>("Assertions");
-        colAssert.setPrefWidth(85);
-        colAssert.setCellValueFactory(cellData -> {
-            int count = cellData.getValue().getAssertions() != null ? cellData.getValue().getAssertions().size() : 0;
-            return new SimpleStringProperty(count > 0 ? count + " rule(s)" : "-");
-        });
-        colAssert.setStyle("-fx-alignment: CENTER;");
-
-        tblCaseSteps.getColumns().addAll(colIndex, colEn, colMethod, colName, colUrl, colDelay, colExt, colAssert);
-        tblCaseSteps.setEditable(true);
-
-        tblCaseSteps.setRowFactory(tv -> {
-            TableRow<TestStep> row = new TableRow<>();
-
-            row.setOnMouseClicked(event -> {
-                if (event.getClickCount() == 2 && (!row.isEmpty())) {
-                    selectTreeItem(row.getItem());
-                }
-            });
-
-            row.setOnDragDetected(event -> {
-                if (!row.isEmpty()) {
-                    draggedCaseStepIndex = row.getIndex();
-                    Dragboard db = row.startDragAndDrop(TransferMode.MOVE);
-                    try {
-                        db.setDragView(row.snapshot(null, null));
-                    } catch (Exception ignored) {}
-                    ClipboardContent cc = new ClipboardContent();
-                    cc.putString("step-row:" + row.getIndex());
-                    db.setContent(cc);
-                    event.consume();
-                }
-            });
-
-            row.setOnDragOver(event -> {
-                Dragboard db = event.getDragboard();
-                if (db.hasString() && db.getString().startsWith("step-row:") && draggedCaseStepIndex != null) {
-                    if (row.getIndex() != draggedCaseStepIndex) {
-                        event.acceptTransferModes(TransferMode.MOVE);
-                        event.consume();
-                    }
-                }
-            });
-
-            row.setOnDragEntered(event -> {
-                Dragboard db = event.getDragboard();
-                if (db.hasString() && db.getString().startsWith("step-row:") && draggedCaseStepIndex != null) {
-                    if (row.getIndex() != draggedCaseStepIndex) {
-                        row.setStyle("-fx-background-color: rgba(59, 130, 246, 0.25); -fx-border-color: #3b82f6; -fx-border-width: 2 0 2 0;");
-                    }
-                }
-            });
-
-            row.setOnDragExited(event -> {
-                row.setStyle("");
-            });
-
-            row.setOnDragDropped(event -> {
-                Dragboard db = event.getDragboard();
-                boolean success = false;
-                if (db.hasString() && db.getString().startsWith("step-row:") && draggedCaseStepIndex != null && selectedTestCase != null) {
-                    int srcIdx = draggedCaseStepIndex;
-                    int dstIdx = row.isEmpty() ? selectedTestCase.getSteps().size() - 1 : row.getIndex();
-                    if (srcIdx >= 0 && srcIdx < selectedTestCase.getSteps().size() && dstIdx >= 0 && dstIdx < selectedTestCase.getSteps().size() && srcIdx != dstIdx) {
-                        TestStep step = selectedTestCase.getSteps().remove(srcIdx);
-                        selectedTestCase.getSteps().add(dstIdx, step);
-                        caseStepsList.setAll(selectedTestCase.getSteps());
-                        refreshProjectTree();
-                        tblCaseSteps.getSelectionModel().select(dstIdx);
-                        updateCaseSummary(selectedTestCase);
-                        success = true;
-                    }
-                }
-                event.setDropCompleted(success);
-                event.consume();
-            });
-
-            row.setOnDragDone(event -> {
-                draggedCaseStepIndex = null;
-                row.setStyle("");
-            });
-
-            return row;
-        });
-
-        tblCaseSteps.setOnDragOver(event -> {
-            if (event.getDragboard().hasString() && event.getDragboard().getString().startsWith("step-row:") && draggedCaseStepIndex != null) {
-                event.acceptTransferModes(TransferMode.MOVE);
-                event.consume();
-            }
-        });
-        tblCaseSteps.setOnDragDropped(event -> {
-            if (draggedCaseStepIndex != null && selectedTestCase != null) {
-                int srcIdx = draggedCaseStepIndex;
-                int dstIdx = selectedTestCase.getSteps().size() - 1;
-                if (srcIdx >= 0 && srcIdx < selectedTestCase.getSteps().size() && srcIdx != dstIdx) {
-                    TestStep step = selectedTestCase.getSteps().remove(srcIdx);
-                    selectedTestCase.getSteps().add(step);
-                    caseStepsList.setAll(selectedTestCase.getSteps());
-                    refreshProjectTree();
-                    tblCaseSteps.getSelectionModel().select(step);
-                    updateCaseSummary(selectedTestCase);
-                    event.setDropCompleted(true);
-                    event.consume();
-                    return;
-                }
-            }
-            event.setDropCompleted(false);
-            event.consume();
-        });
-
-        HBox bottomBar = new HBox(8);
-        bottomBar.setAlignment(Pos.CENTER_LEFT);
-
-        Button btnUp = new Button("▲ Move Up");
-        btnUp.getStyleClass().add("btn-secondary");
-        btnUp.setOnAction(e -> moveCaseStepUp());
-
-        Button btnDown = new Button("▼ Move Down");
-        btnDown.getStyleClass().add("btn-secondary");
-        btnDown.setOnAction(e -> moveCaseStepDown());
-
-        Button btnDuplicate = new Button("📋 Duplicate");
-        btnDuplicate.getStyleClass().add("btn-secondary");
-        btnDuplicate.setOnAction(e -> duplicateCaseStep());
-
-        Button btnDelete = new Button("🗑 Delete Step");
-        btnDelete.getStyleClass().add("btn-danger");
-        btnDelete.setOnAction(e -> deleteCaseStep());
-
-        Region bSpacer = new Region();
-        HBox.setHgrow(bSpacer, Priority.ALWAYS);
-
-        Button btnEditStep = new Button("📝 Edit Selected Step");
-        btnEditStep.getStyleClass().add("btn-action-small");
-        btnEditStep.setOnAction(e -> {
-            TestStep step = tblCaseSteps.getSelectionModel().getSelectedItem();
-            if (step != null) {
-                selectTreeItem(step);
-            } else {
-                showAlert(Alert.AlertType.INFORMATION, "Select Step", "กรุณาเลือก Step ในตารางก่อน");
-            }
-        });
-
-        Button btnRunCase = new Button("▶ Test Run Case");
-        btnRunCase.getStyleClass().add("btn-primary");
-        btnRunCase.setOnAction(e -> dryRunTestCase(btnRunCase));
-
-        bottomBar.getChildren().addAll(btnUp, btnDown, btnDuplicate, btnDelete, bSpacer, btnEditStep, btnRunCase);
-
-        container.getChildren().addAll(headerRow, descRow, stepsHeader, tblCaseSteps, bottomBar);
-        return container;
+    private void ensureEditApiOverlayBuilt() {
+        if (editApiOverlay == null) {
+            buildEditApiOverlay();
+        }
     }
 
-    private Node buildModuleEditorTab() {
-        VBox container = new VBox(12);
-        container.setPadding(new Insets(14));
-
-        HBox headerRow = new HBox(10);
-        headerRow.setAlignment(Pos.CENTER_LEFT);
-
-        Label badgeModule = new Label("📁 MODULE");
-        badgeModule.setStyle("-fx-background-color: #1e293b; -fx-text-fill: #38bdf8; -fx-padding: 5 10; " +
-                "-fx-background-radius: 4; -fx-border-color: #0284c7; -fx-border-radius: 4; " +
-                "-fx-font-size: 11px; -fx-font-weight: bold;");
-
-        txtModuleName = new TextField();
-        txtModuleName.setPromptText("Module Name (e.g. 01. Auth & Users)");
-        HBox.setHgrow(txtModuleName, Priority.ALWAYS);
-        txtModuleName.textProperty().addListener((obs, o, n) -> {
-            if (selectedTestModule != null) {
-                selectedTestModule.setName(n);
-                projectTreeView.refresh();
-            }
-        });
-
-        chkModuleEnabled = new CheckBox("Enabled");
-        chkModuleEnabled.setSelected(true);
-        chkModuleEnabled.selectedProperty().addListener((obs, o, n) -> {
-            if (selectedTestModule != null) {
-                selectedTestModule.setEnabled(n);
-                projectTreeView.refresh();
-            }
-        });
-
-        Button btnAddCase = new Button("+ Add Test Case");
-        btnAddCase.getStyleClass().add("btn-action-small");
-        btnAddCase.setOnAction(e -> {
-            if (selectedTestModule != null) {
-                TestCase tc = new TestCase("New Test Case");
-                tc.getSteps().add(new TestStep("New Request", HttpMethod.GET, "https://httpbin.org/get"));
-                selectedTestModule.getTestCases().add(tc);
-                moduleCasesList.setAll(selectedTestModule.getTestCases());
-                refreshProjectTree();
-                selectTreeItem(tc);
-            }
-        });
-
-        Button btnSaveModule = new Button("💾 Save Project");
-        btnSaveModule.getStyleClass().add("btn-secondary");
-        btnSaveModule.setOnAction(e -> {
-            try {
-                ProjectStorage.saveSystemProject(currentProject);
-                showAlert(Alert.AlertType.INFORMATION, "Module Saved", "บันทึกข้อมูลเรียบร้อยแล้ว");
-            } catch (Exception ex) {
-                showAlert(Alert.AlertType.ERROR, "Save Failed", ex.getMessage());
-            }
-        });
-
-        headerRow.getChildren().addAll(badgeModule, new Label("Module:"), txtModuleName, chkModuleEnabled, btnAddCase, btnSaveModule);
-
-        HBox descRow = new HBox(10);
-        descRow.setAlignment(Pos.CENTER_LEFT);
-        Label lblDesc = new Label("Description:");
-        txtModuleDesc = new TextArea();
-        txtModuleDesc.setPromptText("Optional description of this module");
-        txtModuleDesc.setPrefRowCount(2);
-        HBox.setHgrow(txtModuleDesc, Priority.ALWAYS);
-        txtModuleDesc.textProperty().addListener((obs, o, n) -> {
-            if (selectedTestModule != null) {
-                selectedTestModule.setDescription(n);
-            }
-        });
-        descRow.getChildren().addAll(lblDesc, txtModuleDesc);
-
-        HBox casesHeader = new HBox(12);
-        casesHeader.setAlignment(Pos.CENTER_LEFT);
-        Label lblCasesTitle = new Label("Test Cases in this Module:");
-        lblCasesTitle.setStyle("-fx-font-weight: bold; -fx-text-fill: #e2e8f0; -fx-font-size: 13px;");
-        Region spacer = new Region();
-        HBox.setHgrow(spacer, Priority.ALWAYS);
-        lblModuleSummary = new Label("Cases: 0");
-        lblModuleSummary.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 12px;");
-        casesHeader.getChildren().addAll(lblCasesTitle, spacer, lblModuleSummary);
-
-        tblModuleCases = new TableView<>();
-        tblModuleCases.getStyleClass().add("table-view");
-        tblModuleCases.setItems(moduleCasesList);
-        VBox.setVgrow(tblModuleCases, Priority.ALWAYS);
-
-        TableColumn<TestCase, Number> colIndex = new TableColumn<>("#");
-        colIndex.setPrefWidth(45);
-        colIndex.setCellValueFactory(cellData -> new SimpleIntegerProperty(
-                moduleCasesList.indexOf(cellData.getValue()) + 1));
-        colIndex.setStyle("-fx-alignment: CENTER;");
-
-        TableColumn<TestCase, Boolean> colEn = new TableColumn<>("En");
-        colEn.setPrefWidth(50);
-        colEn.setCellValueFactory(cellData -> {
-            SimpleBooleanProperty prop = new SimpleBooleanProperty(cellData.getValue().isEnabled());
-            prop.addListener((obs, o, n) -> {
-                cellData.getValue().setEnabled(n);
-                projectTreeView.refresh();
-                if (selectedTestModule != null) updateModuleSummary(selectedTestModule);
-            });
-            return prop;
-        });
-        colEn.setCellFactory(CheckBoxTableCell.forTableColumn(colEn));
-        colEn.setStyle("-fx-alignment: CENTER;");
-
-        TableColumn<TestCase, String> colName = new TableColumn<>("Test Case Name");
-        colName.setPrefWidth(260);
-        colName.setCellValueFactory(cellData -> new SimpleStringProperty(cellData.getValue().getName()));
-        colName.setCellFactory(TextFieldTableCell.forTableColumn());
-        colName.setOnEditCommit(e -> {
-            e.getRowValue().setName(e.getNewValue());
-            projectTreeView.refresh();
-        });
-
-        TableColumn<TestCase, String> colDesc = new TableColumn<>("Description");
-        colDesc.setPrefWidth(300);
-        colDesc.setCellValueFactory(cellData -> new SimpleStringProperty(
-                cellData.getValue().getDescription() != null ? cellData.getValue().getDescription() : ""));
-
-        TableColumn<TestCase, String> colSteps = new TableColumn<>("Steps");
-        colSteps.setPrefWidth(100);
-        colSteps.setCellValueFactory(cellData -> new SimpleStringProperty(
-                cellData.getValue().getSteps() != null ? cellData.getValue().getSteps().size() + " steps" : "0 steps"));
-        colSteps.setStyle("-fx-alignment: CENTER;");
-
-        tblModuleCases.getColumns().addAll(colIndex, colEn, colName, colDesc, colSteps);
-        tblModuleCases.setEditable(true);
-
-        tblModuleCases.setRowFactory(tv -> {
-            TableRow<TestCase> row = new TableRow<>();
-
-            row.setOnMouseClicked(event -> {
-                if (event.getClickCount() == 2 && (!row.isEmpty())) {
-                    selectTreeItem(row.getItem());
-                }
-            });
-
-            row.setOnDragDetected(event -> {
-                if (!row.isEmpty()) {
-                    draggedModuleCaseIndex = row.getIndex();
-                    Dragboard db = row.startDragAndDrop(TransferMode.MOVE);
-                    try {
-                        db.setDragView(row.snapshot(null, null));
-                    } catch (Exception ignored) {}
-                    ClipboardContent cc = new ClipboardContent();
-                    cc.putString("case-row:" + row.getIndex());
-                    db.setContent(cc);
-                    event.consume();
-                }
-            });
-
-            row.setOnDragOver(event -> {
-                Dragboard db = event.getDragboard();
-                if (db.hasString() && db.getString().startsWith("case-row:") && draggedModuleCaseIndex != null) {
-                    if (row.getIndex() != draggedModuleCaseIndex) {
-                        event.acceptTransferModes(TransferMode.MOVE);
-                        event.consume();
-                    }
-                }
-            });
-
-            row.setOnDragEntered(event -> {
-                Dragboard db = event.getDragboard();
-                if (db.hasString() && db.getString().startsWith("case-row:") && draggedModuleCaseIndex != null) {
-                    if (row.getIndex() != draggedModuleCaseIndex) {
-                        row.setStyle("-fx-background-color: rgba(59, 130, 246, 0.25); -fx-border-color: #3b82f6; -fx-border-width: 2 0 2 0;");
-                    }
-                }
-            });
-
-            row.setOnDragExited(event -> {
-                row.setStyle("");
-            });
-
-            row.setOnDragDropped(event -> {
-                Dragboard db = event.getDragboard();
-                boolean success = false;
-                if (db.hasString() && db.getString().startsWith("case-row:") && draggedModuleCaseIndex != null && selectedTestModule != null) {
-                    int srcIdx = draggedModuleCaseIndex;
-                    int dstIdx = row.isEmpty() ? selectedTestModule.getTestCases().size() - 1 : row.getIndex();
-                    if (srcIdx >= 0 && srcIdx < selectedTestModule.getTestCases().size() && dstIdx >= 0 && dstIdx < selectedTestModule.getTestCases().size() && srcIdx != dstIdx) {
-                        TestCase tc = selectedTestModule.getTestCases().remove(srcIdx);
-                        selectedTestModule.getTestCases().add(dstIdx, tc);
-                        moduleCasesList.setAll(selectedTestModule.getTestCases());
-                        refreshProjectTree();
-                        tblModuleCases.getSelectionModel().select(dstIdx);
-                        updateModuleSummary(selectedTestModule);
-                        success = true;
-                    }
-                }
-                event.setDropCompleted(success);
-                event.consume();
-            });
-
-            row.setOnDragDone(event -> {
-                draggedModuleCaseIndex = null;
-                row.setStyle("");
-            });
-
-            return row;
-        });
-
-        tblModuleCases.setOnDragOver(event -> {
-            if (event.getDragboard().hasString() && event.getDragboard().getString().startsWith("case-row:") && draggedModuleCaseIndex != null) {
-                event.acceptTransferModes(TransferMode.MOVE);
-                event.consume();
-            }
-        });
-        tblModuleCases.setOnDragDropped(event -> {
-            if (draggedModuleCaseIndex != null && selectedTestModule != null) {
-                int srcIdx = draggedModuleCaseIndex;
-                int dstIdx = selectedTestModule.getTestCases().size() - 1;
-                if (srcIdx >= 0 && srcIdx < selectedTestModule.getTestCases().size() && srcIdx != dstIdx) {
-                    TestCase tc = selectedTestModule.getTestCases().remove(srcIdx);
-                    selectedTestModule.getTestCases().add(tc);
-                    moduleCasesList.setAll(selectedTestModule.getTestCases());
-                    refreshProjectTree();
-                    tblModuleCases.getSelectionModel().select(tc);
-                    updateModuleSummary(selectedTestModule);
-                    event.setDropCompleted(true);
-                    event.consume();
-                    return;
-                }
-            }
-            event.setDropCompleted(false);
-            event.consume();
-        });
-
-        HBox bottomBar = new HBox(8);
-        bottomBar.setAlignment(Pos.CENTER_LEFT);
-
-        Button btnUp = new Button("▲ Move Up");
-        btnUp.getStyleClass().add("btn-secondary");
-        btnUp.setOnAction(e -> {
-            if (selectedTestModule == null || tblModuleCases == null) return;
-            int idx = tblModuleCases.getSelectionModel().getSelectedIndex();
-            if (idx > 0) {
-                Collections.swap(selectedTestModule.getTestCases(), idx, idx - 1);
-                moduleCasesList.setAll(selectedTestModule.getTestCases());
-                refreshProjectTree();
-                tblModuleCases.getSelectionModel().select(idx - 1);
-            }
-        });
-
-        Button btnDown = new Button("▼ Move Down");
-        btnDown.getStyleClass().add("btn-secondary");
-        btnDown.setOnAction(e -> {
-            if (selectedTestModule == null || tblModuleCases == null) return;
-            int idx = tblModuleCases.getSelectionModel().getSelectedIndex();
-            if (idx >= 0 && idx < selectedTestModule.getTestCases().size() - 1) {
-                Collections.swap(selectedTestModule.getTestCases(), idx, idx + 1);
-                moduleCasesList.setAll(selectedTestModule.getTestCases());
-                refreshProjectTree();
-                tblModuleCases.getSelectionModel().select(idx + 1);
-            }
-        });
-
-        Button btnDeleteCase = new Button("🗑 Delete Case");
-        btnDeleteCase.getStyleClass().add("btn-danger");
-        btnDeleteCase.setOnAction(e -> {
-            if (selectedTestModule == null || tblModuleCases == null) return;
-            TestCase tc = tblModuleCases.getSelectionModel().getSelectedItem();
-            if (tc != null) {
-                selectedTestModule.getTestCases().remove(tc);
-                moduleCasesList.setAll(selectedTestModule.getTestCases());
-                projectTreeView.refresh();
-                updateModuleSummary(selectedTestModule);
-            }
-        });
-
-        Region mSpacer = new Region();
-        HBox.setHgrow(mSpacer, Priority.ALWAYS);
-
-        Button btnEditCase = new Button("📋 Edit Selected Case");
-        btnEditCase.getStyleClass().add("btn-action-small");
-        btnEditCase.setOnAction(e -> {
-            TestCase tc = tblModuleCases.getSelectionModel().getSelectedItem();
-            if (tc != null) {
-                selectTreeItem(tc);
-            }
-        });
-
-        bottomBar.getChildren().addAll(btnUp, btnDown, btnDeleteCase, mSpacer, btnEditCase);
-
-        container.getChildren().addAll(headerRow, descRow, casesHeader, tblModuleCases, bottomBar);
-        return container;
+    private void ensureTestResultsOverlayBuilt() {
+        if (testResultsOverlay == null) {
+            buildTestResultsOverlay();
+        }
     }
 
-    private void loadTestCaseToEditor(TestCase tc) {
+    private void openEditApiOverlay(CaseWorkspacePane hostPane, TestCase tc, TestStep step) {
+        if (step == null) return;
+        ensureEditApiOverlayBuilt();
+        if (editingHostPane != null) closeEditApiOverlay();
+        CaseWorkspacePane targetPane = hostPane != null ? hostPane : openOrSelectCaseTab(tc);
+        if (targetPane == null) return;
+        this.editingHostPane = targetPane;
+        this.selectedTestCase = tc;
+        this.selectedTestModule = tc != null ? findModuleContainingCase(tc) : null;
+        this.selectedStep = step;
+
+        loadStepToEditor(step);
+        resetEditApiResponsePanel();
+        updateEditApiTabBadges();
+
+        if (lblEditStepBreadcrumb != null) {
+            String modName = selectedTestModule != null ? selectedTestModule.getName() + " / " : "";
+            String caseName = tc != null ? tc.getName() + "  ›  " : "";
+            lblEditStepBreadcrumb.setText(modName + caseName + step.getName());
+        }
+        targetPane.showApiEditor(editApiOverlay, this::closeEditApiOverlay);
+    }
+
+    private void closeEditApiOverlay() {
+        syncCurrentStepTablesToModel();
+        if (editingHostPane != null) {
+            editingHostPane.hideApiEditor();
+            editingHostPane.refreshAll();
+            editingHostPane = null;
+        }
+        selectedStep = null;
+        if (selectedTestCase != null) {
+            updateCaseTabTitle(selectedTestCase);
+        }
+    }
+
+    private void resetEditApiResponsePanel() {
+        if (editResponseEmptyBox != null) {
+            editResponseEmptyBox.setVisible(true);
+            editResponseEmptyBox.setManaged(true);
+        }
+        if (editResponseTabs != null) {
+            editResponseTabs.setVisible(false);
+            editResponseTabs.setManaged(false);
+        }
+        if (lblEditRespStatusBadge != null) {
+            lblEditRespStatusBadge.setVisible(false);
+            lblEditRespStatusBadge.setManaged(false);
+        }
+        if (lblEditResponseMeta != null) lblEditResponseMeta.setText("");
+        if (btnEditCopyCurl != null) {
+            btnEditCopyCurl.setVisible(false);
+            btnEditCopyCurl.setManaged(false);
+        }
+    }
+
+    private void updateEditApiTabBadges() {
+        if (selectedStep == null) return;
+        if (tabEditHeaders != null) {
+            long hCount = tblHeaders != null
+                    ? tblHeaders.getItems().stream().filter(kv -> kv.isEnabled() && kv.getKey() != null && !kv.getKey().isBlank()).count()
+                    : 0;
+            tabEditHeaders.setText(hCount > 0 ? "Headers (" + hCount + ")" : "Headers");
+        }
+        if (tabEditParams != null) {
+            long pCount = tblParams != null
+                    ? tblParams.getItems().stream().filter(kv -> kv.isEnabled() && kv.getKey() != null && !kv.getKey().isBlank()).count()
+                    : 0;
+            tabEditParams.setText(pCount > 0 ? "Params (" + pCount + ")" : "Params");
+        }
+        if (tabEditBody != null) {
+            boolean hasBody = cmbBodyType != null && cmbBodyType.getValue() != HttpRequestConfig.BodyType.NONE
+                    && txtBodyContent != null && txtBodyContent.getText() != null && !txtBodyContent.getText().isBlank();
+            tabEditBody.setText(hasBody ? "Body (1)" : "Body");
+        }
+        if (tabEditExtractors != null) {
+            long eCount = tblExtractors != null
+                    ? tblExtractors.getItems().stream().filter(VariableExtractor::isEnabled).count()
+                    : 0;
+            tabEditExtractors.setText(eCount > 0 ? "Extractors (" + eCount + ")" : "Extractors");
+        }
+        if (tabEditPostScript != null) {
+            boolean hasPs = txtPostScript != null && txtPostScript.getText() != null && !txtPostScript.getText().isBlank();
+            tabEditPostScript.setText(hasPs ? "Post-response ●" : "Post-response");
+        }
+        if (tabEditAssertions != null) {
+            long aCount = tblAssertions != null
+                    ? tblAssertions.getItems().stream().filter(StepAssertion::isEnabled).count()
+                    : 0;
+            tabEditAssertions.setText(aCount > 0 ? "Assertions (" + aCount + ")" : "Assertions");
+        }
+    }
+
+
+    private TestCase cloneTestCase(TestCase src) {
+        TestCase copy = new TestCase(src.getName() + " (Copy)");
+        copy.setEnabled(src.isEnabled());
+        copy.setDescription(src.getDescription());
+        if (src.getTags() != null) {
+            copy.setTags(new ArrayList<>(src.getTags()));
+        }
+        for (TestStep step : src.getSteps()) {
+            copy.getSteps().add(CaseWorkspacePane.copyStep(step));
+        }
+        return copy;
+    }
+
+    private void openImportCurlForCase(TestCase tc, List<TestStep> destination) {
         if (tc == null) return;
-        if (txtCaseName != null) txtCaseName.setText(tc.getName());
-        if (chkCaseEnabled != null) chkCaseEnabled.setSelected(tc.isEnabled());
-        if (txtCaseDesc != null) txtCaseDesc.setText(tc.getDescription() != null ? tc.getDescription() : "");
-        if (lblCaseModuleBadge != null) {
-            lblCaseModuleBadge.setText(selectedTestModule != null ? "📁 " + selectedTestModule.getName() : "📁 (No Module)");
-        }
-        caseStepsList.setAll(tc.getSteps());
-        updateCaseSummary(tc);
-    }
-
-    private void updateCaseSummary(TestCase tc) {
-        if (lblCaseSummary == null || tc == null) return;
-        int total = tc.getSteps().size();
-        long enabledCount = tc.getSteps().stream().filter(TestStep::isEnabled).count();
-        long totalDelay = tc.getSteps().stream().mapToLong(TestStep::getDelayMs).sum();
-        lblCaseSummary.setText(String.format("Steps: %d (%d enabled)  |  Total Think Time: %d ms", total, enabledCount, totalDelay));
-    }
-
-    private void loadModuleToEditor(TestModule tm) {
-        if (tm == null) return;
-        if (txtModuleName != null) txtModuleName.setText(tm.getName());
-        if (chkModuleEnabled != null) chkModuleEnabled.setSelected(tm.isEnabled());
-        if (txtModuleDesc != null) txtModuleDesc.setText(tm.getDescription() != null ? tm.getDescription() : "");
-        moduleCasesList.setAll(tm.getTestCases());
-        updateModuleSummary(tm);
-    }
-
-    private void updateModuleSummary(TestModule tm) {
-        if (lblModuleSummary == null || tm == null) return;
-        int total = tm.getTestCases().size();
-        long enabledCount = tm.getTestCases().stream().filter(TestCase::isEnabled).count();
-        lblModuleSummary.setText(String.format("Test Cases: %d (%d enabled)", total, enabledCount));
-    }
-
-    private void moveCaseStepUp() {
-        if (selectedTestCase == null || tblCaseSteps == null) return;
-        int idx = tblCaseSteps.getSelectionModel().getSelectedIndex();
-        if (idx > 0) {
-            Collections.swap(selectedTestCase.getSteps(), idx, idx - 1);
-            caseStepsList.setAll(selectedTestCase.getSteps());
-            refreshProjectTree();
-            tblCaseSteps.getSelectionModel().select(idx - 1);
-        }
-    }
-
-    private void moveCaseStepDown() {
-        if (selectedTestCase == null || tblCaseSteps == null) return;
-        int idx = tblCaseSteps.getSelectionModel().getSelectedIndex();
-        if (idx >= 0 && idx < selectedTestCase.getSteps().size() - 1) {
-            Collections.swap(selectedTestCase.getSteps(), idx, idx + 1);
-            caseStepsList.setAll(selectedTestCase.getSteps());
-            refreshProjectTree();
-            tblCaseSteps.getSelectionModel().select(idx + 1);
-        }
-    }
-
-    private void duplicateCaseStep() {
-        if (selectedTestCase == null || tblCaseSteps == null) return;
-        TestStep step = tblCaseSteps.getSelectionModel().getSelectedItem();
-        if (step == null) return;
-        int idx = selectedTestCase.getSteps().indexOf(step);
-        TestStep copy = cloneTestStep(step);
-        copy.setName(step.getName() + " (Copy)");
-        if (idx >= 0 && idx < selectedTestCase.getSteps().size()) {
-            selectedTestCase.getSteps().add(idx + 1, copy);
-        } else {
-            selectedTestCase.getSteps().add(copy);
-        }
-        caseStepsList.setAll(selectedTestCase.getSteps());
-        refreshProjectTree();
-        tblCaseSteps.getSelectionModel().select(copy);
-        updateCaseSummary(selectedTestCase);
-    }
-
-    private void deleteCaseStep() {
-        if (selectedTestCase == null || tblCaseSteps == null) return;
-        TestStep step = tblCaseSteps.getSelectionModel().getSelectedItem();
-        if (step == null) return;
-        selectedTestCase.getSteps().remove(step);
-        caseStepsList.setAll(selectedTestCase.getSteps());
-        refreshProjectTree();
-        updateCaseSummary(selectedTestCase);
-    }
-
-    private TestStep cloneTestStep(TestStep src) {
-        TestStep dst = new TestStep();
-        dst.setName(src.getName());
-        dst.setEnabled(src.isEnabled());
-        dst.setDelayMs(src.getDelayMs());
-        dst.setPostScript(src.getPostScript());
-
-        HttpRequestConfig srcReq = src.getRequest();
-        HttpRequestConfig dstReq = dst.getRequest();
-        if (srcReq != null) {
-            dstReq.setMethod(srcReq.getMethod());
-            dstReq.setUrl(srcReq.getUrl());
-            dstReq.setBodyType(srcReq.getBodyType());
-            dstReq.setBody(srcReq.getBody());
-            dstReq.setTimeoutMs(srcReq.getTimeoutMs());
-            if (srcReq.getHeaders() != null) {
-                List<KeyValuePair> headers = new ArrayList<>();
-                for (KeyValuePair kv : srcReq.getHeaders()) {
-                    headers.add(new KeyValuePair(kv.isEnabled(), kv.getKey(), kv.getValue()));
-                }
-                dstReq.setHeaders(headers);
-            }
-            if (srcReq.getQueryParams() != null) {
-                List<KeyValuePair> params = new ArrayList<>();
-                for (KeyValuePair kv : srcReq.getQueryParams()) {
-                    params.add(new KeyValuePair(kv.isEnabled(), kv.getKey(), kv.getValue()));
-                }
-                dstReq.setQueryParams(params);
-            }
-        }
-        if (src.getExtractors() != null) {
-            List<VariableExtractor> exts = new ArrayList<>();
-            for (VariableExtractor ve : src.getExtractors()) {
-                VariableExtractor cve = new VariableExtractor(ve.getVariableName(), ve.getExpression());
-                cve.setType(ve.getType());
-                cve.setEnabled(ve.isEnabled());
-                cve.setDefaultValue(ve.getDefaultValue());
-                exts.add(cve);
-            }
-            dst.setExtractors(exts);
-        }
-        if (src.getAssertions() != null) {
-            List<StepAssertion> asserts = new ArrayList<>();
-            for (StepAssertion sa : src.getAssertions()) {
-                StepAssertion csa = new StepAssertion(sa.getType(), sa.getExpectedValue());
-                csa.setEnabled(sa.isEnabled());
-                csa.setDescription(sa.getDescription());
-                asserts.add(csa);
-            }
-            dst.setAssertions(asserts);
-        }
-        return dst;
-    }
-
-    private void showCurlImportDialogForCase() {
-        if (selectedTestCase == null) {
-            showAlert(Alert.AlertType.INFORMATION, "Import cURL", "Select a test case first.");
-            return;
-        }
-
         Dialog<ButtonType> dialog = new Dialog<>();
         dialog.initOwner(primaryStage);
         dialog.setTitle("Import cURL to Test Case");
-        dialog.setHeaderText("Paste a cURL command to add as a new test step to: " + selectedTestCase.getName());
+        dialog.setHeaderText("Paste a cURL command to add as a new step in: " + tc.getName());
         TextArea input = new TextArea();
         input.setPromptText("curl --request POST 'https://api.example.com/login' \\\n  --header 'Content-Type: application/json' \\\n  --data-raw '{\"username\":\"demo\"}'");
         input.setPrefRowCount(9);
@@ -1713,11 +1541,10 @@ public class MainViewController {
                 if (stepName.length() > 50) stepName = stepName.substring(0, 47) + "...";
                 TestStep step = new TestStep(stepName, config.getMethod(), config.getUrl());
                 step.setRequest(config);
-                selectedTestCase.getSteps().add(step);
-                caseStepsList.setAll(selectedTestCase.getSteps());
-                refreshProjectTree();
-                updateCaseSummary(selectedTestCase);
-                selectTreeItem(step);
+                destination.add(step);
+                CaseWorkspacePane pane = openCasePanes.get(tc.getId());
+                if (pane != null) pane.refreshAll();
+                openEditApiOverlay(pane, tc, step);
                 return ButtonType.OK;
             } catch (IllegalArgumentException ex) {
                 showAlert(Alert.AlertType.ERROR, "Import cURL failed", ex.getMessage());
@@ -1727,152 +1554,36 @@ public class MainViewController {
         dialog.showAndWait();
     }
 
-    private void dryRunTestCase(Button sourceButton) {
-        if (selectedTestCase == null) return;
-        List<TestStep> stepsToRun = selectedTestCase.getSteps().stream()
-                .filter(TestStep::isEnabled)
-                .toList();
-        if (stepsToRun.isEmpty()) {
-            showAlert(Alert.AlertType.INFORMATION, "Run Test Case", "ไม่มี Test Step ที่เปิดใช้งาน (Enabled) ใน Test Case นี้");
-            return;
-        }
-
-        sourceButton.setDisable(true);
-        Task<String> task = new Task<>() {
-            @Override
-            protected String call() throws Exception {
-                StringBuilder log = new StringBuilder();
-                log.append("=== DRY RUN: ").append(selectedTestCase.getName()).append(" ===\n");
-                log.append("Executing ").append(stepsToRun.size()).append(" step(s) sequentially...\n\n");
-
-                int passed = 0;
-                int failed = 0;
-                Map<String, String> sessionVars = new HashMap<>();
-
-                for (int i = 0; i < stepsToRun.size(); i++) {
-                    TestStep step = stepsToRun.get(i);
-                    log.append("[").append(i + 1).append("/").append(stepsToRun.size()).append("] ")
-                       .append(step.getName()).append(" (").append(step.getRequest().getMethod()).append(" ").append(step.getRequest().getUrl()).append(")...\n");
-
-                    long t0 = System.currentTimeMillis();
-                    try {
-                        String targetUrl = resolveUrlForEnvironment(step.getRequest().getUrl());
-                        targetUrl = appendQueryParams(targetUrl, step.getRequest().getQueryParams());
-                        for (Map.Entry<String, String> e : sessionVars.entrySet()) {
-                            targetUrl = targetUrl.replace("${" + e.getKey() + "}", e.getValue());
-                        }
-
-                        HttpRequest.Builder builder = HttpRequest.newBuilder()
-                                .uri(URI.create(targetUrl))
-                                .timeout(java.time.Duration.ofMillis(Math.max(1000, step.getRequest().getTimeoutMs())));
-
-                        if (step.getRequest().getHeaders() != null) {
-                            for (KeyValuePair h : step.getRequest().getHeaders()) {
-                                if (!h.isEnabled() || h.getKey() == null || h.getKey().isBlank()) continue;
-                                String val = resolveEnvironmentValue(h.getValue());
-                                for (Map.Entry<String, String> e : sessionVars.entrySet()) {
-                                    val = val.replace("${" + e.getKey() + "}", e.getValue());
-                                }
-                                try {
-                                    builder.header(h.getKey().trim(), val);
-                                } catch (Exception ignored) {}
-                            }
-                        }
-
-                        String body = resolveEnvironmentValue(step.getRequest().getBody());
-                        if (body != null) {
-                            for (Map.Entry<String, String> e : sessionVars.entrySet()) {
-                                body = body.replace("${" + e.getKey() + "}", e.getValue());
-                            }
-                        }
-                        HttpRequest.BodyPublisher publisher = step.getRequest().getBodyType() == HttpRequestConfig.BodyType.NONE
-                                ? HttpRequest.BodyPublishers.noBody()
-                                : HttpRequest.BodyPublishers.ofString(body != null ? body : "", StandardCharsets.UTF_8);
-
-                        builder.method(step.getRequest().getMethod().name(), publisher);
-
-                        HttpResponse<String> response = HttpClient.newBuilder()
-                                .followRedirects(HttpClient.Redirect.NORMAL)
-                                .connectTimeout(java.time.Duration.ofMillis(Math.max(1000, step.getRequest().getTimeoutMs())))
-                                .build()
-                                .send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-
-                        long cost = System.currentTimeMillis() - t0;
-                        boolean ok = response.statusCode() >= 200 && response.statusCode() < 400;
-                        if (ok) passed++; else failed++;
-
-                        log.append("    -> Status: ").append(response.statusCode())
-                           .append(" | Latency: ").append(cost).append(" ms")
-                           .append(" | ").append(ok ? "PASS ✔" : "FAIL ✘").append("\n");
-
-                        if (step.getExtractors() != null && !step.getExtractors().isEmpty()) {
-                            for (VariableExtractor ve : step.getExtractors()) {
-                                String extracted = null;
-                                if (ve.getExpression() != null && response.body() != null) {
-                                    String expr = ve.getExpression().replace("$.", "").replace("$", "").trim();
-                                    if (response.body().contains("\"" + expr + "\"")) {
-                                        try {
-                                            int idx = response.body().indexOf("\"" + expr + "\"");
-                                            int colon = response.body().indexOf(":", idx);
-                                            int quote1 = response.body().indexOf("\"", colon);
-                                            int quote2 = response.body().indexOf("\"", quote1 + 1);
-                                            if (quote1 != -1 && quote2 != -1) {
-                                                extracted = response.body().substring(quote1 + 1, quote2);
-                                            }
-                                        } catch (Exception ignored) {}
-                                    }
-                                }
-                                if (extracted != null && ve.getVariableName() != null) {
-                                    sessionVars.put(ve.getVariableName(), extracted);
-                                    log.append("    -> Extracted: ").append(ve.getVariableName()).append(" = ").append(extracted).append("\n");
-                                }
-                            }
-                        }
-                    } catch (Exception ex) {
-                        failed++;
-                        long cost = System.currentTimeMillis() - t0;
-                        log.append("    -> ERROR: ").append(ex.getMessage()).append(" (").append(cost).append(" ms) FAIL ✘\n");
-                    }
-                    log.append("\n");
-                }
-
-                log.append("=========================================\n");
-                log.append("SUMMARY: ").append(passed).append(" PASSED, ").append(failed).append(" FAILED (Total: ").append(stepsToRun.size()).append(")\n");
-                return log.toString();
-            }
-        };
-
-        task.setOnSucceeded(e -> {
-            sourceButton.setDisable(false);
-            showRequestResult(task.getValue());
-        });
-        task.setOnFailed(e -> {
-            sourceButton.setDisable(false);
-            showAlert(Alert.AlertType.ERROR, "Dry Run Failed", task.getException() != null ? task.getException().getMessage() : "Unknown error");
-        });
-        Thread t = new Thread(task, "dryrun-case");
-        t.setDaemon(true);
-        t.start();
-    }
-
     private void selectTreeItem(Object target) {
         if (projectTreeView == null || target == null) return;
         TreeItem<Object> root = projectTreeView.getRoot();
         if (root == null) return;
         TreeItem<Object> found = findTreeItem(root, target);
         if (found != null) {
-            projectTreeView.getSelectionModel().select(found);
-            TreeItem<Object> p = found.getParent();
-            while (p != null) {
-                p.setExpanded(true);
-                p = p.getParent();
+            boolean prev = suppressTreeSelection;
+            suppressTreeSelection = true;
+            try {
+                TreeItem<Object> p = found.getParent();
+                while (p != null) {
+                    p.setExpanded(true);
+                    p = p.getParent();
+                }
+                if (projectTreeView.getSelectionModel().getSelectedItem() != found) {
+                    projectTreeView.getSelectionModel().select(found);
+                }
+            } finally {
+                suppressTreeSelection = prev;
             }
         }
     }
 
     private TreeItem<Object> findTreeItem(TreeItem<Object> current, Object target) {
         if (current == null) return null;
-        if (current.getValue() == target) return current;
+        Object val = current.getValue();
+        if (val == target) return current;
+        if (val instanceof TestCase a && target instanceof TestCase b && a.getId().equals(b.getId())) {
+            return current;
+        }
         for (TreeItem<Object> child : current.getChildren()) {
             TreeItem<Object> found = findTreeItem(child, target);
             if (found != null) return found;
@@ -1903,7 +1614,8 @@ public class MainViewController {
             try {
                 selectedStep.setRequest(CurlImporter.parse(input.getText()));
                 loadStepToEditor(selectedStep);
-                projectTreeView.refresh();
+                updateEditApiTabBadges();
+                if (editingHostPane != null) editingHostPane.refreshStepsCards();
                 return ButtonType.OK;
             } catch (IllegalArgumentException ex) {
                 showAlert(Alert.AlertType.ERROR, "Import cURL failed", ex.getMessage());
@@ -1911,6 +1623,43 @@ public class MainViewController {
             }
         });
         dialog.showAndWait();
+    }
+
+    private boolean isLikelyDownloadUrl(String url) {
+        if (url == null) return false;
+        String path = url.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
+        return path.matches(".*\\.(apk|aab|zip|gz|tgz|tar|7z|rar|pdf|dmg|exe|msi|iso|bin)$");
+    }
+
+    private int requestTimeoutForUrl(String url, int configuredTimeoutMs) {
+        int timeout = Math.max(1000, configuredTimeoutMs);
+        return isLikelyDownloadUrl(url) && timeout <= 10000 ? 600000 : timeout;
+    }
+
+    private void openEditApiOverlay(TestCase tc, TestStep step) {
+        CaseWorkspacePane pane = tc != null ? openCasePanes.get(tc.getId()) : null;
+        openEditApiOverlay(pane, tc, step);
+    }
+
+    private String resolveActiveEnvNameForStep() {
+        if (selectedTestCase != null && selectedTestCase.getRunConfig() != null) {
+            String caseEnv = selectedTestCase.getRunConfig().getEnvironmentName();
+            if (caseEnv != null && !caseEnv.isBlank()) {
+                return caseEnv.trim();
+            }
+        }
+        return currentProject != null ? currentProject.getActiveEnvironment() : null;
+    }
+
+    private static class SingleStepResponse {
+        int statusCode;
+        String targetUrl;
+        String body;
+        List<KeyValuePair> responseHeaders = new ArrayList<>();
+        String actualRequest;
+        long bytes;
+        long elapsedMs;
+        boolean success;
     }
 
     private void testSelectedRequest(Button sourceButton) {
@@ -1922,70 +1671,159 @@ public class MainViewController {
         TestStep step = selectedStep;
         syncCurrentStepTablesToModel();
         HttpRequestConfig requestConfig = step.getRequest();
-        sourceButton.setDisable(true);
-        Task<String> task = new Task<>() {
+        final String envName = resolveActiveEnvNameForStep();
+        if (sourceButton != null) sourceButton.setDisable(true);
+        if (lblEditResponseMeta != null) lblEditResponseMeta.setText("Sending request...");
+
+        Task<SingleStepResponse> task = new Task<>() {
             @Override
-            protected String call() throws Exception {
-                String targetUrl = resolveUrlForEnvironment(requestConfig.getResolvedUrl());
-                targetUrl = appendQueryParams(targetUrl, requestConfig.getQueryParams());
+            protected SingleStepResponse call() throws Exception {
+                long t0 = System.currentTimeMillis();
+                String rawWithPath = resolvePathVariables(requestConfig.getResolvedUrl(), requestConfig.getPathVariables(), envName);
+                String targetUrl = resolveUrlForEnvironmentName(rawWithPath, envName);
+                targetUrl = appendQueryParams(targetUrl, requestConfig.getQueryParams(), envName);
+                int timeoutMs = requestTimeoutForUrl(targetUrl, requestConfig.getTimeoutMs());
 
                 HttpRequest.Builder builder = HttpRequest.newBuilder()
                         .uri(URI.create(targetUrl))
-                        .timeout(java.time.Duration.ofMillis(Math.max(1000, requestConfig.getTimeoutMs())));
+                        .timeout(java.time.Duration.ofMillis(timeoutMs));
+
+                List<KeyValuePair> sentHeaders = new ArrayList<>();
                 if (requestConfig.getHeaders() != null) {
                     for (KeyValuePair header : requestConfig.getHeaders()) {
                         if (!header.isEnabled() || header.getKey() == null || header.getKey().isBlank()) continue;
+                        String hk = header.getKey().trim();
+                        String hv = resolveEnvironmentValueForEnv(header.getValue(), envName);
+                        sentHeaders.add(new KeyValuePair(true, hk, hv));
                         try {
-                            builder.header(header.getKey().trim(), resolveEnvironmentValue(header.getValue()));
+                            builder.header(hk, hv);
                         } catch (IllegalArgumentException ignored) {
                             // HttpClient rejects restricted headers such as Host/Content-Length.
                         }
                     }
                 }
 
-                String body = resolveEnvironmentValue(requestConfig.getBody());
+                String body = resolveEnvironmentValueForEnv(requestConfig.getBody(), envName);
                 HttpRequest.BodyPublisher publisher = requestConfig.getBodyType() == HttpRequestConfig.BodyType.NONE
                         ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8);
                 builder.method(requestConfig.getMethod().name(), publisher);
 
-                HttpResponse<String> response = HttpClient.newBuilder()
-                        .followRedirects(HttpClient.Redirect.NORMAL)
-                        .connectTimeout(java.time.Duration.ofMillis(Math.max(1000, requestConfig.getTimeoutMs())))
-                        .build()
-                        .send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-
-                StringBuilder result = new StringBuilder();
-                result.append(requestConfig.getMethod()).append(" ").append(targetUrl).append("\n")
-                        .append("Request headers:\n");
-                if (requestConfig.getHeaders() != null) {
-                    for (KeyValuePair header : requestConfig.getHeaders()) {
-                        if (header.isEnabled()) {
-                            result.append(header.getKey()).append(": ").append(header.getValue()).append("\n");
-                        }
-                    }
+                StringBuilder curl = new StringBuilder();
+                curl.append("curl -X ").append(requestConfig.getMethod().name()).append(" \"").append(targetUrl).append("\"");
+                for (KeyValuePair h : sentHeaders) {
+                    if ("Host".equalsIgnoreCase(h.getKey()) || "Content-Length".equalsIgnoreCase(h.getKey())) continue;
+                    curl.append(" \\\n  -H \"").append(h.getKey()).append(": ").append(h.getValue().replace("\"", "\\\"")).append("\"");
                 }
-                result.append("\n")
-                        .append("Status: ").append(response.statusCode()).append("\n\n")
-                        .append("Response headers:\n");
-                response.headers().map().forEach((key, values) -> result.append(key).append(": ")
-                        .append(String.join(", ", values)).append("\n"));
-                result.append("\nResponse body:\n").append(response.body());
-                return result.toString();
+                if (requestConfig.getBodyType() != HttpRequestConfig.BodyType.NONE && !body.isBlank()) {
+                    curl.append(" \\\n  --data-raw '").append(body.replace("'", "'\"'\"'")).append("'");
+                }
+                lastEditCurlCommand = curl.toString();
+
+                StringBuilder actualReq = new StringBuilder();
+                actualReq.append(requestConfig.getMethod().name()).append(" ").append(targetUrl).append("\n\nRequest Headers:\n");
+                for (KeyValuePair h : sentHeaders) {
+                    actualReq.append(h.getKey()).append(": ").append(h.getValue()).append("\n");
+                }
+                if (requestConfig.getBodyType() != HttpRequestConfig.BodyType.NONE && !body.isBlank()) {
+                    actualReq.append("\nRequest Body:\n").append(body);
+                }
+
+                HttpClient client = HttpClient.newBuilder()
+                        .followRedirects(HttpClient.Redirect.NORMAL)
+                        .connectTimeout(java.time.Duration.ofMillis(timeoutMs))
+                        .build();
+
+                SingleStepResponse res = new SingleStepResponse();
+                res.targetUrl = targetUrl;
+                res.actualRequest = actualReq.toString();
+
+                if (isLikelyDownloadUrl(targetUrl)) {
+                    HttpResponse<Void> response = client.send(builder.build(), HttpResponse.BodyHandlers.discarding());
+                    res.elapsedMs = Math.max(1, System.currentTimeMillis() - t0);
+                    res.statusCode = response.statusCode();
+                    res.success = res.statusCode >= 200 && res.statusCode < 400;
+                    response.headers().map().forEach((k, vs) -> res.responseHeaders.add(new KeyValuePair(true, k, String.join(", ", vs))));
+                    res.bytes = response.headers().firstValueAsLong("Content-Length").orElse(0L);
+                    res.body = "Content-Type: " + response.headers().firstValue("Content-Type").orElse("unknown")
+                            + "\nContent-Length: " + res.bytes + " bytes\n(Binary download consumed)";
+                    return res;
+                }
+
+                HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                res.elapsedMs = Math.max(1, System.currentTimeMillis() - t0);
+                res.statusCode = response.statusCode();
+                res.success = res.statusCode >= 200 && res.statusCode < 400;
+                response.headers().map().forEach((k, vs) -> res.responseHeaders.add(new KeyValuePair(true, k, String.join(", ", vs))));
+                res.body = response.body() != null ? response.body() : "";
+                res.bytes = res.body.getBytes(StandardCharsets.UTF_8).length;
+                return res;
             }
         };
         task.setOnSucceeded(e -> {
-            sourceButton.setDisable(false);
-            showRequestResult(task.getValue());
+            if (sourceButton != null) sourceButton.setDisable(false);
+            if (selectedStep != step) return;
+            showInlineStepResponse(task.getValue());
         });
         task.setOnFailed(e -> {
-            sourceButton.setDisable(false);
-            showAlert(Alert.AlertType.ERROR, "Test Request failed",
-                    task.getException() == null ? "Unknown error" : task.getException().getMessage());
+            if (sourceButton != null) sourceButton.setDisable(false);
+            if (selectedStep != step) return;
+            String msg = task.getException() == null ? "Unknown error" : task.getException().getMessage();
+            if (editResponseEmptyBox != null) { editResponseEmptyBox.setVisible(false); editResponseEmptyBox.setManaged(false); }
+            if (editResponseTabs != null) { editResponseTabs.setVisible(true); editResponseTabs.setManaged(true); }
+            if (lblEditRespStatusBadge != null) {
+                lblEditRespStatusBadge.setText("ERR");
+                lblEditRespStatusBadge.setStyle("-fx-background-color: rgba(239,68,68,0.18); -fx-text-fill: #f87171; -fx-border-color: rgba(239,68,68,0.45); -fx-border-radius: 5; -fx-background-radius: 5; -fx-padding: 2 8; -fx-font-weight: bold;");
+                lblEditRespStatusBadge.setVisible(true); lblEditRespStatusBadge.setManaged(true);
+            }
+            if (lblEditResponseMeta != null) lblEditResponseMeta.setText("Request failed");
+            if (editRespBodyHolder != null) editRespBodyHolder.getChildren().setAll(createDetailTextArea(msg));
         });
         Thread thread = new Thread(task, "echoload-test-request");
         thread.setDaemon(true);
         thread.start();
+    }
+
+    private void showInlineStepResponse(SingleStepResponse res) {
+        if (res == null) return;
+        if (editResponseEmptyBox != null) {
+            editResponseEmptyBox.setVisible(false);
+            editResponseEmptyBox.setManaged(false);
+        }
+        if (editResponseTabs != null) {
+            editResponseTabs.setVisible(true);
+            editResponseTabs.setManaged(true);
+            editResponseTabs.getSelectionModel().select(0);
+        }
+        if (lblEditRespStatusBadge != null) {
+            lblEditRespStatusBadge.setText(String.valueOf(res.statusCode));
+            if (res.success) {
+                lblEditRespStatusBadge.setStyle("-fx-background-color: rgba(16,185,129,0.18); -fx-text-fill: #34d399; -fx-border-color: rgba(16,185,129,0.45); -fx-border-radius: 5; -fx-background-radius: 5; -fx-padding: 2 8; -fx-font-weight: bold;");
+            } else {
+                lblEditRespStatusBadge.setStyle("-fx-background-color: rgba(239,68,68,0.18); -fx-text-fill: #f87171; -fx-border-color: rgba(239,68,68,0.45); -fx-border-radius: 5; -fx-background-radius: 5; -fx-padding: 2 8; -fx-font-weight: bold;");
+            }
+            lblEditRespStatusBadge.setVisible(true);
+            lblEditRespStatusBadge.setManaged(true);
+        }
+        if (lblEditResponseMeta != null) {
+            lblEditResponseMeta.setText(res.elapsedMs + " ms   •   " + formatBytes(res.bytes));
+        }
+        if (btnEditCopyCurl != null) {
+            btnEditCopyCurl.setVisible(!lastEditCurlCommand.isBlank());
+            btnEditCopyCurl.setManaged(!lastEditCurlCommand.isBlank());
+        }
+        if (editRespBodyHolder != null) {
+            editRespBodyHolder.getChildren().setAll(createBodyViewer(res.body, true));
+        }
+        if (editRespHeadersHolder != null) {
+            editRespHeadersHolder.getChildren().setAll(createKeyValueTable(res.responseHeaders));
+        }
+        if (editRespCookiesHolder != null) {
+            editRespCookiesHolder.getChildren().setAll(createKeyValueTable(extractCookiesFromHeaders(res.responseHeaders)));
+        }
+        if (txtEditActualRequest != null) {
+            txtEditActualRequest.setText(res.actualRequest != null ? res.actualRequest : "");
+        }
     }
 
     private void syncHeaderEditorToModel() {
@@ -2026,7 +1864,23 @@ public class MainViewController {
         }
     }
 
-    private String appendQueryParams(String url, List<KeyValuePair> params) {
+    private String resolvePathVariables(String url, List<KeyValuePair> pathVars, String envName) {
+        if (url == null) return "";
+        String res = url;
+        if (pathVars != null) {
+            for (KeyValuePair kv : pathVars) {
+                if (!kv.isEnabled() || kv.getKey() == null || kv.getKey().isBlank()) continue;
+                String k = kv.getKey().trim();
+                String v = resolveEnvironmentValueForEnv(kv.getValue() != null ? kv.getValue() : "", envName);
+                if (!v.isEmpty()) {
+                    res = res.replace(":" + k, v).replace("{" + k + "}", v);
+                }
+            }
+        }
+        return res;
+    }
+
+    private String appendQueryParams(String url, List<KeyValuePair> params, String envName) {
         if (params == null || params.isEmpty()) return url;
         StringBuilder result = new StringBuilder(url);
         boolean hasQuery = url.contains("?");
@@ -2034,19 +1888,23 @@ public class MainViewController {
             if (!param.isEnabled() || param.getKey() == null || param.getKey().isBlank()) continue;
             result.append(hasQuery ? '&' : '?');
             hasQuery = true;
-            result.append(URLEncoder.encode(resolveEnvironmentValue(param.getKey()), StandardCharsets.UTF_8));
-            result.append('=').append(URLEncoder.encode(resolveEnvironmentValue(param.getValue()), StandardCharsets.UTF_8));
+            result.append(URLEncoder.encode(resolveEnvironmentValueForEnv(param.getKey(), envName), StandardCharsets.UTF_8));
+            result.append('=').append(URLEncoder.encode(resolveEnvironmentValueForEnv(param.getValue(), envName), StandardCharsets.UTF_8));
         }
         return result.toString();
     }
 
     private String resolveEnvironmentValue(String value) {
+        return resolveEnvironmentValueForEnv(value, currentProject != null ? currentProject.getActiveEnvironment() : null);
+    }
+
+    private String resolveEnvironmentValueForEnv(String value, String envName) {
         if (value == null) return "";
-        EnvironmentProfile profile = findEnvironment(currentProject.getActiveEnvironment());
+        EnvironmentProfile profile = findEnvironment(envName != null && !envName.isBlank() ? envName : (currentProject != null ? currentProject.getActiveEnvironment() : null));
         if (profile == null || profile.getVariables() == null) return value;
         String resolved = value;
         for (KeyValuePair variable : profile.getVariables()) {
-            if (variable.getKey() != null) {
+            if (variable.isEnabled() && variable.getKey() != null) {
                 resolved = resolved.replace("${" + variable.getKey() + "}",
                         variable.getValue() == null ? "" : variable.getValue());
             }
@@ -2055,8 +1913,15 @@ public class MainViewController {
     }
 
     private String resolveUrlForEnvironment(String requestUrl) {
-        String request = resolveEnvironmentValue(requestUrl == null ? "" : requestUrl.trim());
-        EnvironmentProfile profile = findEnvironment(currentProject.getActiveEnvironment());
+        return resolveUrlForEnvironmentName(requestUrl, currentProject != null ? currentProject.getActiveEnvironment() : null);
+    }
+
+    private String resolveUrlForEnvironmentName(String requestUrl, String envName) {
+        String request = resolveEnvironmentValueForEnv(requestUrl == null ? "" : requestUrl.trim(), envName);
+        if (request.startsWith("http://") || request.startsWith("https://")) {
+            return request;
+        }
+        EnvironmentProfile profile = findEnvironment(envName != null && !envName.isBlank() ? envName : (currentProject != null ? currentProject.getActiveEnvironment() : null));
         String base = profile == null ? currentProject.getBaseUrl() : profile.getBaseUrl();
         if (base == null || base.isBlank()) return request;
         try {
@@ -2071,26 +1936,11 @@ public class MainViewController {
         }
     }
 
-    private void showRequestResult(String result) {
-        Dialog<ButtonType> dialog = new Dialog<>();
-        dialog.initOwner(primaryStage);
-        dialog.setTitle("Test Request Result");
-        dialog.setHeaderText("Request completed");
-        TextArea output = new TextArea(result);
-        output.setEditable(false);
-        output.setWrapText(false);
-        output.setPrefRowCount(24);
-        output.setPrefColumnCount(100);
-        dialog.getDialogPane().setContent(output);
-        dialog.getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
-        dialog.showAndWait();
-    }
-
     private Node buildPostScriptView() {
         VBox box = new VBox(8);
         box.setPadding(new Insets(10));
 
-        Label info = new Label("💡 เก็บค่าจาก response ไว้ในตัวแปรเพื่อใช้ใน flow ต่อไป เช่น ${token}\n" +
+        Label info = new Label("\uD83D\uDCA1 เก็บค่าจาก response ไว้ในตัวแปรเพื่อใช้ใน flow ต่อไป เช่น ${token}\n" +
                 "รองรับ syntax หลากหลาย: token = res.data.token หรือ vars.put(\"token\", res.data.token)");
         info.setStyle("-fx-text-fill: #93c5fd;");
 
@@ -2104,7 +1954,10 @@ public class MainViewController {
                 "// ใน step ถัดไปสามารถเรียกใช้ ${token} ใน URL, Header, Body, Param ได้ทันที");
         VBox.setVgrow(txtPostScript, Priority.ALWAYS);
         txtPostScript.textProperty().addListener((obs, oldValue, newValue) -> {
-            if (selectedStep != null) selectedStep.setPostScript(newValue);
+            if (selectedStep != null) {
+                selectedStep.setPostScript(newValue);
+                updateEditApiTabBadges();
+            }
         });
 
         HBox snippets = new HBox(8);
@@ -2148,20 +2001,27 @@ public class MainViewController {
         VBox.setVgrow(tblHeaders, Priority.ALWAYS);
 
         TableColumn<KeyValuePair, Boolean> colEn = new TableColumn<>("En");
-        colEn.setCellValueFactory(d -> new SimpleBooleanProperty(d.getValue().isEnabled()));
+        colEn.setCellValueFactory(d -> {
+            SimpleBooleanProperty prop = new SimpleBooleanProperty(d.getValue().isEnabled());
+            prop.addListener((obs, o, n) -> {
+                d.getValue().setEnabled(n != null && n);
+                updateEditApiTabBadges();
+            });
+            return prop;
+        });
         colEn.setCellFactory(CheckBoxTableCell.forTableColumn(colEn));
         colEn.setPrefWidth(40);
 
         TableColumn<KeyValuePair, String> colKey = new TableColumn<>("Key");
         colKey.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getKey()));
         colKey.setCellFactory(column -> commitOnFocusLostCell());
-        colKey.setOnEditCommit(e -> e.getRowValue().setKey(e.getNewValue()));
+        colKey.setOnEditCommit(e -> { e.getRowValue().setKey(e.getNewValue()); updateEditApiTabBadges(); });
         colKey.setPrefWidth(180);
 
         TableColumn<KeyValuePair, String> colVal = new TableColumn<>("Value");
         colVal.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getValue()));
         colVal.setCellFactory(column -> commitOnFocusLostCell());
-        colVal.setOnEditCommit(e -> e.getRowValue().setValue(e.getNewValue()));
+        colVal.setOnEditCommit(e -> { e.getRowValue().setValue(e.getNewValue()); updateEditApiTabBadges(); });
         colVal.setPrefWidth(260);
 
         tblHeaders.getColumns().addAll(colEn, colKey, colVal);
@@ -2174,6 +2034,7 @@ public class MainViewController {
                 KeyValuePair kv = new KeyValuePair("Header-Name", "value");
                 selectedStep.getRequest().getHeaders().add(kv);
                 tblHeaders.getItems().add(kv);
+                updateEditApiTabBadges();
             }
         });
 
@@ -2182,6 +2043,7 @@ public class MainViewController {
         btnPresetJson.setOnAction(e -> {
             if (selectedStep != null) {
                 upsertHeader("Content-Type", "application/json");
+                updateEditApiTabBadges();
             }
         });
 
@@ -2190,6 +2052,7 @@ public class MainViewController {
         btnPresetAuth.setOnAction(e -> {
             if (selectedStep != null) {
                 upsertHeader("Authorization", "Bearer ${token}");
+                updateEditApiTabBadges();
             }
         });
 
@@ -2200,6 +2063,7 @@ public class MainViewController {
             if (sel != null && selectedStep != null) {
                 selectedStep.getRequest().getHeaders().remove(sel);
                 tblHeaders.getItems().remove(sel);
+                updateEditApiTabBadges();
             }
         });
 
@@ -2236,6 +2100,58 @@ public class MainViewController {
         };
     }
 
+    private TextFieldTableCell<KeyValuePair, String> pathVariableCell(
+            BiConsumer<KeyValuePair, String> updateValue) {
+        return new TextFieldTableCell<>() {
+            private TextField editor;
+            private ChangeListener<String> textListener;
+            private ChangeListener<Boolean> focusListener;
+
+            @Override
+            public void startEdit() {
+                super.startEdit();
+                if (!isEditing() || !(getGraphic() instanceof TextField textField)
+                        || getTableRow() == null || getTableRow().getItem() == null) return;
+
+                stopTracking();
+                KeyValuePair item = getTableRow().getItem();
+                editor = textField;
+                textListener = (obs, oldText, newText) -> {
+                    if (isEditing() && getTableRow() != null && getTableRow().getItem() == item) {
+                        updateValue.accept(item, newText);
+                    }
+                };
+                focusListener = (obs, wasFocused, isFocused) -> {
+                    if (!isFocused && isEditing()) commitEdit(textField.getText());
+                };
+                editor.textProperty().addListener(textListener);
+                editor.focusedProperty().addListener(focusListener);
+            }
+
+            @Override
+            public void commitEdit(String value) {
+                stopTracking();
+                super.commitEdit(value);
+            }
+
+            @Override
+            public void cancelEdit() {
+                stopTracking();
+                super.cancelEdit();
+            }
+
+            private void stopTracking() {
+                if (editor != null) {
+                    if (textListener != null) editor.textProperty().removeListener(textListener);
+                    if (focusListener != null) editor.focusedProperty().removeListener(focusListener);
+                }
+                editor = null;
+                textListener = null;
+                focusListener = null;
+            }
+        };
+    }
+
     private Node buildParamsView() {
         VBox box = new VBox(8);
         box.setPadding(new Insets(10));
@@ -2245,20 +2161,27 @@ public class MainViewController {
         VBox.setVgrow(tblParams, Priority.ALWAYS);
 
         TableColumn<KeyValuePair, Boolean> colEn = new TableColumn<>("En");
-        colEn.setCellValueFactory(d -> new SimpleBooleanProperty(d.getValue().isEnabled()));
+        colEn.setCellValueFactory(d -> {
+            SimpleBooleanProperty prop = new SimpleBooleanProperty(d.getValue().isEnabled());
+            prop.addListener((obs, o, n) -> {
+                d.getValue().setEnabled(n != null && n);
+                updateEditApiTabBadges();
+            });
+            return prop;
+        });
         colEn.setCellFactory(CheckBoxTableCell.forTableColumn(colEn));
         colEn.setPrefWidth(40);
 
         TableColumn<KeyValuePair, String> colKey = new TableColumn<>("Parameter Name");
         colKey.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getKey()));
         colKey.setCellFactory(column -> commitOnFocusLostCell());
-        colKey.setOnEditCommit(e -> e.getRowValue().setKey(e.getNewValue()));
+        colKey.setOnEditCommit(e -> { e.getRowValue().setKey(e.getNewValue()); updateEditApiTabBadges(); });
         colKey.setPrefWidth(200);
 
         TableColumn<KeyValuePair, String> colVal = new TableColumn<>("Value");
         colVal.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getValue()));
         colVal.setCellFactory(column -> commitOnFocusLostCell());
-        colVal.setOnEditCommit(e -> e.getRowValue().setValue(e.getNewValue()));
+        colVal.setOnEditCommit(e -> { e.getRowValue().setValue(e.getNewValue()); updateEditApiTabBadges(); });
         colVal.setPrefWidth(260);
 
         tblParams.getColumns().addAll(colEn, colKey, colVal);
@@ -2271,6 +2194,7 @@ public class MainViewController {
                 KeyValuePair kv = new KeyValuePair("paramName", "${value}");
                 selectedStep.getRequest().getQueryParams().add(kv);
                 tblParams.getItems().add(kv);
+                updateEditApiTabBadges();
             }
         });
 
@@ -2281,6 +2205,7 @@ public class MainViewController {
             if (sel != null && selectedStep != null) {
                 selectedStep.getRequest().getQueryParams().remove(sel);
                 tblParams.getItems().remove(sel);
+                updateEditApiTabBadges();
             }
         });
 
@@ -2301,6 +2226,7 @@ public class MainViewController {
         cmbBodyType.valueProperty().addListener((obs, o, n) -> {
             if (selectedStep != null && n != null) {
                 selectedStep.getRequest().setBodyType(n);
+                updateEditApiTabBadges();
             }
         });
 
@@ -2312,6 +2238,7 @@ public class MainViewController {
                 selectedStep.getRequest().setBody(txtBodyContent.getText());
                 selectedStep.getRequest().setBodyType(HttpRequestConfig.BodyType.JSON);
                 cmbBodyType.setValue(HttpRequestConfig.BodyType.JSON);
+                updateEditApiTabBadges();
             }
         });
 
@@ -2323,6 +2250,7 @@ public class MainViewController {
         txtBodyContent.textProperty().addListener((obs, o, n) -> {
             if (selectedStep != null) {
                 selectedStep.getRequest().setBody(n);
+                updateEditApiTabBadges();
             }
         });
 
@@ -2334,7 +2262,7 @@ public class MainViewController {
         VBox box = new VBox(8);
         box.setPadding(new Insets(10));
 
-        Label info = new Label("💡 Extract variables from response to pass to subsequent steps (Correlation / Chaining)");
+        Label info = new Label("\uD83D\uDD17 Extract variables from response to pass to subsequent steps (Correlation / Chaining)");
         info.setStyle("-fx-text-fill: #93c5fd;");
 
         tblExtractors = new TableView<>();
@@ -2342,26 +2270,33 @@ public class MainViewController {
         VBox.setVgrow(tblExtractors, Priority.ALWAYS);
 
         TableColumn<VariableExtractor, Boolean> colEn = new TableColumn<>("En");
-        colEn.setCellValueFactory(d -> new SimpleBooleanProperty(d.getValue().isEnabled()));
+        colEn.setCellValueFactory(d -> {
+            SimpleBooleanProperty prop = new SimpleBooleanProperty(d.getValue().isEnabled());
+            prop.addListener((obs, o, n) -> {
+                d.getValue().setEnabled(n != null && n);
+                updateEditApiTabBadges();
+            });
+            return prop;
+        });
         colEn.setCellFactory(CheckBoxTableCell.forTableColumn(colEn));
         colEn.setPrefWidth(40);
 
         TableColumn<VariableExtractor, String> colVar = new TableColumn<>("Variable Name");
         colVar.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getVariableName()));
         colVar.setCellFactory(column -> commitOnFocusLostCell());
-        colVar.setOnEditCommit(e -> e.getRowValue().setVariableName(e.getNewValue()));
+        colVar.setOnEditCommit(e -> { e.getRowValue().setVariableName(e.getNewValue()); updateEditApiTabBadges(); });
         colVar.setPrefWidth(160);
 
         TableColumn<VariableExtractor, String> colExpr = new TableColumn<>("JSONPath / Regex Expression");
         colExpr.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getExpression()));
         colExpr.setCellFactory(column -> commitOnFocusLostCell());
-        colExpr.setOnEditCommit(e -> e.getRowValue().setExpression(e.getNewValue()));
+        colExpr.setOnEditCommit(e -> { e.getRowValue().setExpression(e.getNewValue()); updateEditApiTabBadges(); });
         colExpr.setPrefWidth(240);
 
         TableColumn<VariableExtractor, String> colDef = new TableColumn<>("Default Value");
         colDef.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getDefaultValue()));
         colDef.setCellFactory(column -> commitOnFocusLostCell());
-        colDef.setOnEditCommit(e -> e.getRowValue().setDefaultValue(e.getNewValue()));
+        colDef.setOnEditCommit(e -> { e.getRowValue().setDefaultValue(e.getNewValue()); updateEditApiTabBadges(); });
         colDef.setPrefWidth(120);
 
         tblExtractors.getColumns().addAll(colEn, colVar, colExpr, colDef);
@@ -2374,6 +2309,7 @@ public class MainViewController {
                 VariableExtractor ext = new VariableExtractor("extractedVar", "$.data.token");
                 selectedStep.getExtractors().add(ext);
                 tblExtractors.getItems().add(ext);
+                updateEditApiTabBadges();
             }
         });
 
@@ -2384,6 +2320,7 @@ public class MainViewController {
             if (sel != null && selectedStep != null) {
                 selectedStep.getExtractors().remove(sel);
                 tblExtractors.getItems().remove(sel);
+                updateEditApiTabBadges();
             }
         });
 
@@ -2396,7 +2333,7 @@ public class MainViewController {
         VBox box = new VBox(8);
         box.setPadding(new Insets(10));
 
-        Label info = new Label("💡 Assertions to validate response correctness (Status Code, Body Text, Max Latency)");
+        Label info = new Label("\u2705 Assertions to validate response correctness (Status Code, Body Text, Max Latency)");
         info.setStyle("-fx-text-fill: #93c5fd;");
 
         tblAssertions = new TableView<>();
@@ -2404,7 +2341,14 @@ public class MainViewController {
         VBox.setVgrow(tblAssertions, Priority.ALWAYS);
 
         TableColumn<StepAssertion, Boolean> colEn = new TableColumn<>("En");
-        colEn.setCellValueFactory(d -> new SimpleBooleanProperty(d.getValue().isEnabled()));
+        colEn.setCellValueFactory(d -> {
+            SimpleBooleanProperty prop = new SimpleBooleanProperty(d.getValue().isEnabled());
+            prop.addListener((obs, o, n) -> {
+                d.getValue().setEnabled(n != null && n);
+                updateEditApiTabBadges();
+            });
+            return prop;
+        });
         colEn.setCellFactory(CheckBoxTableCell.forTableColumn(colEn));
         colEn.setPrefWidth(40);
 
@@ -2415,7 +2359,7 @@ public class MainViewController {
         TableColumn<StepAssertion, String> colExp = new TableColumn<>("Expected Value");
         colExp.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getExpectedValue()));
         colExp.setCellFactory(column -> commitOnFocusLostCell());
-        colExp.setOnEditCommit(e -> e.getRowValue().setExpectedValue(e.getNewValue()));
+        colExp.setOnEditCommit(e -> { e.getRowValue().setExpectedValue(e.getNewValue()); updateEditApiTabBadges(); });
         colExp.setPrefWidth(260);
 
         tblAssertions.getColumns().addAll(colEn, colType, colExp);
@@ -2428,6 +2372,7 @@ public class MainViewController {
                 StepAssertion a = new StepAssertion(StepAssertion.Type.STATUS_CODE, "200");
                 selectedStep.getAssertions().add(a);
                 tblAssertions.getItems().add(a);
+                updateEditApiTabBadges();
             }
         });
 
@@ -2438,6 +2383,7 @@ public class MainViewController {
                 StepAssertion a = new StepAssertion(StepAssertion.Type.RESPONSE_BODY_CONTAINS, "success");
                 selectedStep.getAssertions().add(a);
                 tblAssertions.getItems().add(a);
+                updateEditApiTabBadges();
             }
         });
 
@@ -2448,6 +2394,7 @@ public class MainViewController {
                 StepAssertion a = new StepAssertion(StepAssertion.Type.RESPONSE_TIME_LT, "2000");
                 selectedStep.getAssertions().add(a);
                 tblAssertions.getItems().add(a);
+                updateEditApiTabBadges();
             }
         });
 
@@ -2458,6 +2405,7 @@ public class MainViewController {
             if (sel != null && selectedStep != null) {
                 selectedStep.getAssertions().remove(sel);
                 tblAssertions.getItems().remove(sel);
+                updateEditApiTabBadges();
             }
         });
 
@@ -2466,339 +2414,71 @@ public class MainViewController {
         return box;
     }
 
-    private Node buildVUserAndCsvTab() {
-        ScrollPane scroll = new ScrollPane();
-        scroll.setFitToWidth(true);
+    private void buildTestResultsOverlay() {
+        testResultsOverlay = new BorderPane();
+        testResultsOverlay.getStyleClass().add("overlay-drawer-pane");
 
-        VBox content = new VBox(16);
-        content.setPadding(new Insets(16));
+        // Top Bar: ? Test Results | Case Title | Status | Stop
+        HBox topBar = new HBox(12);
+        topBar.getStyleClass().add("overlay-top-bar");
+        topBar.setAlignment(Pos.CENTER_LEFT);
 
-        // 1. Concurrency / VUsers Card
-        VBox vuserCard = new VBox(12);
-        vuserCard.getStyleClass().add("card-box");
+        Button btnClose = new Button("\u2715  Test Results");
+        btnClose.getStyleClass().add("overlay-close-btn");
+        btnClose.setOnAction(e -> closeTestResultsOverlay());
 
-        Label card1Title = new Label("1. Virtual Users & Test Profile (การตั้งค่าโหลดและโหมดการทดสอบ)");
-        card1Title.getStyleClass().add("card-title");
-        Label card1Sub = new Label("เลือกโหมดการทดสอบสำเร็จรูป หรือกำหนดจำนวนผู้ใช้ (Virtual Users), Ramp-up rate และระยะเวลาด้วยตนเอง");
-        card1Sub.getStyleClass().add("card-subtitle");
+        lblResultsTitle = new Label("");
+        lblResultsTitle.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 12.5px; -fx-font-weight: 600;");
 
-        // Test Mode Selector Row
-        HBox testModeRow = new HBox(12);
-        testModeRow.setAlignment(Pos.CENTER_LEFT);
-        Label lblModeTitle = new Label("Test Mode (โหมดการทดสอบ):");
-        lblModeTitle.setPrefWidth(180);
-        lblModeTitle.setStyle("-fx-font-weight: bold;");
+        lblResultsOverlayStatus = new Label("IDLE");
+        lblResultsOverlayStatus.getStyleClass().add("status-pill-idle");
 
-        cmbTestMode = new ComboBox<>();
-        cmbTestMode.getItems().addAll(
-            "0 Custom (กำหนดค่าเอง)",
-            "1 Smoke Test (การทดสอบเบื้องต้น)",
-            "2 Average Load Test (การทดสอบสภาวะปกติ)",
-            "3 Spike Test (การทดสอบสภาวะคนแห่เข้ามาพร้อมกัน)",
-            "4 Stress Test (การทดสอบหาขีดจำกัด)",
-            "5 Soak / Endurance Test (การทดสอบความเสถียรระยะยาว)"
-        );
-        cmbTestMode.setValue("0 Custom (กำหนดค่าเอง)");
-        cmbTestMode.setPrefWidth(380);
-        HBox.setHgrow(cmbTestMode, Priority.ALWAYS);
+        Region sp = new Region();
+        HBox.setHgrow(sp, Priority.ALWAYS);
 
-        testModeRow.getChildren().addAll(lblModeTitle, cmbTestMode);
+        btnOverlayStop = new Button("\u23F9  Stop Run");
+        btnOverlayStop.getStyleClass().add("btn-danger");
+        btnOverlayStop.setVisible(false);
+        btnOverlayStop.setManaged(false);
+        btnOverlayStop.setOnAction(e -> stopLoadTest());
 
-        // Test Mode Description Box
-        lblTestModeDesc = new Label();
-        lblTestModeDesc.setWrapText(true);
-        lblTestModeDesc.setStyle(
-            "-fx-background-color: rgba(59, 130, 246, 0.08); " +
-            "-fx-border-color: rgba(59, 130, 246, 0.35); " +
-            "-fx-border-radius: 6px; -fx-background-radius: 6px; " +
-            "-fx-padding: 8px 14px; -fx-text-fill: #93c5fd; -fx-font-size: 12px; -fx-line-spacing: 2px;"
-        );
-        lblTestModeDesc.setMaxWidth(Double.MAX_VALUE);
-        updateTestModeDescription("0 Custom");
+        topBar.getChildren().addAll(btnClose, lblResultsTitle, lblResultsOverlayStatus, sp, btnOverlayStop);
+        testResultsOverlay.setTop(topBar);
 
-        cmbTestMode.valueProperty().addListener((obs, o, n) -> {
-            onTestModeSelected(n);
-        });
+        // Main Center VBox: Context Banner + Live Progress + TabPane(Overview, Failure, Detailed Report)
+        VBox mainBox = new VBox(10);
+        mainBox.setPadding(new Insets(12, 18, 12, 18));
 
-        // Threads Input Field (Virtual Users)
-        HBox threadsRow = new HBox(12);
-        threadsRow.setAlignment(Pos.CENTER_LEFT);
-        Label lblT = new Label("Virtual Users (Threads):");
-        lblT.setPrefWidth(180);
-        txtThreadCount = new TextField("10");
-        txtThreadCount.setPrefWidth(130);
-        txtThreadCount.setStyle("-fx-font-weight: bold; -fx-text-fill: #60a5fa;");
-        txtThreadCount.setPromptText("e.g. 10, 100, 1000");
+        lblResultsContextBanner = new Label("Ready");
+        lblResultsContextBanner.getStyleClass().add("results-context-banner");
+        lblResultsContextBanner.setStyle("-fx-text-fill: #cbd5e1; -fx-font-size: 12.5px; -fx-font-weight: 600;");
+        lblResultsContextBanner.setMaxWidth(Double.MAX_VALUE);
 
-        Label lblUnitUsers = new Label("Users / Threads (จำนวนผู้ใช้พร้อมกัน)");
-        lblUnitUsers.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 12px;");
-
-        txtThreadCount.textProperty().addListener((obs, o, n) -> {
-            if (n == null) return;
-            String filtered = n.replaceAll("[^0-9]", "");
-            if (!n.equals(filtered)) {
-                txtThreadCount.setText(filtered);
-                return;
-            }
-            if (!filtered.isEmpty()) {
-                try {
-                    int val = Integer.parseInt(filtered);
-                    currentProject.getVuserConfig().setThreadCount(val);
-                    if (!isUpdatingTestMode && cmbTestMode.getValue() != null && !cmbTestMode.getValue().startsWith("0")) {
-                        switchToCustomMode();
-                    }
-                    autoSaveProjectSilently();
-                } catch (Exception ignored) {}
-            }
-        });
-        threadsRow.getChildren().addAll(lblT, txtThreadCount, lblUnitUsers);
-
-        // Ramp-up Input Field
-        HBox rampRow = new HBox(12);
-        rampRow.setAlignment(Pos.CENTER_LEFT);
-        Label lblR = new Label("Ramp-up Period (Seconds):");
-        lblR.setPrefWidth(180);
-        txtRampUp = new TextField("5");
-        txtRampUp.setPrefWidth(130);
-        txtRampUp.setStyle("-fx-font-weight: bold; -fx-text-fill: #60a5fa;");
-        txtRampUp.setPromptText("e.g. 0, 5, 30");
-
-        Label lblUnitRamp = new Label("Seconds (ระยะเวลาค่อยๆ ทยอยเพิ่มผู้ใช้จนครบ)");
-        lblUnitRamp.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 12px;");
-
-        txtRampUp.textProperty().addListener((obs, o, n) -> {
-            if (n == null) return;
-            String filtered = n.replaceAll("[^0-9]", "");
-            if (!n.equals(filtered)) {
-                txtRampUp.setText(filtered);
-                return;
-            }
-            if (!filtered.isEmpty()) {
-                try {
-                    int val = Integer.parseInt(filtered);
-                    currentProject.getVuserConfig().setRampUpSeconds(val);
-                    if (!isUpdatingTestMode && cmbTestMode.getValue() != null && !cmbTestMode.getValue().startsWith("0")) {
-                        switchToCustomMode();
-                    }
-                    autoSaveProjectSilently();
-                } catch (Exception ignored) {}
-            }
-        });
-        rampRow.getChildren().addAll(lblR, txtRampUp, lblUnitRamp);
-
-        // Mode: Iterations vs Duration
-        HBox modeRow = new HBox(16);
-        modeRow.setAlignment(Pos.CENTER_LEFT);
-        Label lblModeDurationTitle = new Label("Duration / Loop Target:");
-        lblModeDurationTitle.setPrefWidth(180);
-
-        ToggleGroup tg = new ToggleGroup();
-        rdoIterations = new RadioButton("Fixed Iterations (Loop Count)");
-        rdoIterations.setToggleGroup(tg);
-        rdoIterations.setSelected(true);
-
-        txtLoopCount = new TextField("1");
-        txtLoopCount.setPrefWidth(60);
-        txtLoopCount.textProperty().addListener((obs, o, n) -> {
-            try {
-                int val = Integer.parseInt(n.trim());
-                currentProject.getVuserConfig().setLoopCount(val);
-                if (!isUpdatingTestMode && cmbTestMode.getValue() != null && !cmbTestMode.getValue().startsWith("0")) {
-                    switchToCustomMode();
-                }
-                autoSaveProjectSilently();
-            } catch (Exception ignored) {}
-        });
-
-        rdoDuration = new RadioButton("Fixed Duration (Seconds)");
-        rdoDuration.setToggleGroup(tg);
-
-        txtDuration = new TextField("60");
-        txtDuration.setPrefWidth(70);
-        txtDuration.setDisable(true);
-        txtDuration.textProperty().addListener((obs, o, n) -> {
-            try {
-                int val = Integer.parseInt(n.trim());
-                currentProject.getVuserConfig().setDurationSeconds(val);
-                if (!isUpdatingTestMode && cmbTestMode.getValue() != null && !cmbTestMode.getValue().startsWith("0")) {
-                    switchToCustomMode();
-                }
-                autoSaveProjectSilently();
-            } catch (Exception ignored) {}
-        });
-
-        tg.selectedToggleProperty().addListener((obs, o, n) -> {
-            boolean isDuration = (n == rdoDuration);
-            txtDuration.setDisable(!isDuration);
-            txtLoopCount.setDisable(isDuration);
-            currentProject.getVuserConfig().setDurationBased(isDuration);
-            if (!isUpdatingTestMode && cmbTestMode.getValue() != null && !cmbTestMode.getValue().startsWith("0")) {
-                switchToCustomMode();
-            }
-            autoSaveProjectSilently();
-        });
-
-        modeRow.getChildren().addAll(lblModeDurationTitle, rdoIterations, txtLoopCount, new Label("times"), rdoDuration, txtDuration, new Label("sec"));
-
-        vuserCard.getChildren().addAll(card1Title, card1Sub, testModeRow, lblTestModeDesc, threadsRow, rampRow, modeRow);
-
-        // 2. CSV Data Import Card
-        VBox csvCard = new VBox(12);
-        csvCard.getStyleClass().add("card-box");
-
-        Label card2Title = new Label("2. VUser Data Import (CSV Parameterization)");
-        card2Title.getStyleClass().add("card-title");
-        Label card2Sub = new Label("Feed unique virtual user data (username, password, token, etc.) from CSV");
-        card2Sub.getStyleClass().add("card-subtitle");
-
-        chkUseCsv = new CheckBox("Enable CSV Data Source for VUsers");
-        chkUseCsv.selectedProperty().addListener((obs, o, n) -> {
-            currentProject.getVuserConfig().setUseCsvData(n);
-            autoSaveProjectSilently();
-        });
-
-        HBox csvFileRow = new HBox(8);
-        csvFileRow.setAlignment(Pos.CENTER_LEFT);
-        txtCsvPath = new TextField();
-        txtCsvPath.setPromptText("Path to CSV file (e.g. C:/users.csv)");
-        HBox.setHgrow(txtCsvPath, Priority.ALWAYS);
-        txtCsvPath.textProperty().addListener((obs, o, n) -> {
-            currentProject.getVuserConfig().setCsvFilePath(n != null ? n.trim() : "");
-            autoSaveProjectSilently();
-        });
-
-        Button btnBrowseCsv = new Button("📁 Browse CSV...");
-        btnBrowseCsv.getStyleClass().add("btn-secondary");
-        btnBrowseCsv.setOnAction(e -> {
-            FileChooser chooser = new FileChooser();
-            chooser.setTitle("Select CSV File for VUsers");
-            chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("CSV Files (*.csv)", "*.csv"));
-            File file = chooser.showOpenDialog(primaryStage);
-            if (file != null) {
-                txtCsvPath.setText(file.getAbsolutePath());
-                chkUseCsv.setSelected(true);
-                loadCsvPreview(file, cmbDelimiter.getValue());
-                syncVUserFromForm();
-                autoSaveProjectSilently();
-            }
-        });
-
-        Button btnGenerateSampleCsv = new Button("✨ Generate Sample CSV");
-        btnGenerateSampleCsv.getStyleClass().add("btn-action-small");
-        btnGenerateSampleCsv.setOnAction(e -> {
-            try {
-                File sampleFile = new File(System.getProperty("user.dir"), "sample_vusers.csv");
-                CsvHelper.createSampleCsv(sampleFile);
-                txtCsvPath.setText(sampleFile.getAbsolutePath());
-                chkUseCsv.setSelected(true);
-                loadCsvPreview(sampleFile, ",");
-                syncVUserFromForm();
-                autoSaveProjectSilently();
-                showAlert(Alert.AlertType.INFORMATION, "Sample CSV Created", "Created: " + sampleFile.getAbsolutePath());
-            } catch (Exception ex) {
-                showAlert(Alert.AlertType.ERROR, "Error", "Could not generate sample CSV: " + ex.getMessage());
-            }
-        });
-
-        csvFileRow.getChildren().addAll(txtCsvPath, btnBrowseCsv, btnGenerateSampleCsv);
-
-        // Variables & Options
-        HBox csvOptsRow = new HBox(16);
-        csvOptsRow.setAlignment(Pos.CENTER_LEFT);
-
-        Label lblVars = new Label("Variable Names:");
-        txtCsvVariables = new TextField();
-        txtCsvVariables.setPromptText("username,password,role (leave empty for CSV header)");
-        HBox.setHgrow(txtCsvVariables, Priority.ALWAYS);
-        txtCsvVariables.textProperty().addListener((obs, o, n) -> {
-            currentProject.getVuserConfig().setCsvVariableNames(n != null ? n.trim() : "");
-            autoSaveProjectSilently();
-        });
-
-        Label lblDelim = new Label("Delimiter:");
-        cmbDelimiter = new ComboBox<>(FXCollections.observableArrayList(",", ";", "\\t", "|"));
-        cmbDelimiter.setValue(",");
-        cmbDelimiter.valueProperty().addListener((obs, o, n) -> {
-            currentProject.getVuserConfig().setCsvDelimiter(n);
-            if (txtCsvPath.getText() != null && !txtCsvPath.getText().isEmpty()) {
-                loadCsvPreview(new File(txtCsvPath.getText()), n);
-            }
-            autoSaveProjectSilently();
-        });
-
-        chkRecycleEof = new CheckBox("Recycle on EOF");
-        chkRecycleEof.setSelected(true);
-        chkRecycleEof.selectedProperty().addListener((obs, o, n) -> {
-            currentProject.getVuserConfig().setRecycleOnEOF(n);
-            autoSaveProjectSilently();
-        });
-
-        chkStopThreadEof = new CheckBox("Stop Thread on EOF");
-        chkStopThreadEof.selectedProperty().addListener((obs, o, n) -> {
-            currentProject.getVuserConfig().setStopThreadOnEOF(n);
-            autoSaveProjectSilently();
-        });
-
-        csvOptsRow.getChildren().addAll(lblVars, txtCsvVariables, lblDelim, cmbDelimiter, chkRecycleEof, chkStopThreadEof);
-
-        // CSV Table Preview
-        Label previewTitle = new Label("CSV Data Preview (First 50 Rows):");
-        previewTitle.setStyle("-fx-font-weight: bold; -fx-text-fill: #cbd5e1;");
-
-        tblCsvPreview = new TableView<>();
-        tblCsvPreview.setPrefHeight(180);
-
-        // Guide Box
-        VBox guideBox = new VBox(4);
-        guideBox.setStyle("-fx-background-color: #171b27; -fx-border-color: #2b354d; -fx-padding: 8; -fx-background-radius: 6;");
-        Label guideTitle = new Label("📌 How to use VUser variables in your Test Steps:");
-        guideTitle.setStyle("-fx-font-weight: bold; -fx-text-fill: #60a5fa;");
-        Label g1 = new Label("• In URL or Query Params: https://api.example.com/users/${username}");
-        Label g2 = new Label("• In Request Headers: Authorization: Bearer ${token}");
-        Label g3 = new Label("• In JSON Request Body: { \"user\": \"${username}\", \"password\": \"${password}\" }");
-        g1.setStyle("-fx-text-fill: #94a3b8;");
-        g2.setStyle("-fx-text-fill: #94a3b8;");
-        g3.setStyle("-fx-text-fill: #94a3b8;");
-        guideBox.getChildren().addAll(guideTitle, g1, g2, g3);
-
-        csvCard.getChildren().addAll(card2Title, card2Sub, chkUseCsv, csvFileRow, csvOptsRow, previewTitle, tblCsvPreview, guideBox);
-
-        content.getChildren().addAll(vuserCard, csvCard);
-        scroll.setContent(content);
-        return scroll;
-    }
-
-    private Node buildLiveMonitorTab() {
-        VBox container = new VBox(10);
-        container.setPadding(new Insets(10));
-
-        // Test Progress Bar Box with Metric Tags
+        // Progress Bar Box
         liveProgressBox = new VBox(6);
         liveProgressBox.setStyle(
-            "-fx-background-color: #1e293b; -fx-background-radius: 8px; -fx-border-color: #334155; " +
-            "-fx-border-radius: 8px; -fx-padding: 8px 14px;"
+                "-fx-background-color: #181c28; -fx-background-radius: 8px; -fx-border-color: #262d40; " +
+                "-fx-border-radius: 8px; -fx-padding: 8px 14px;"
         );
         HBox progressHeader = new HBox(10);
         progressHeader.setAlignment(Pos.CENTER_LEFT);
 
-        Label lblProgressTitle = new Label("Test Progress:");
+        Label lblProgressTitle = new Label("Progress:");
         lblProgressTitle.setStyle("-fx-font-weight: bold; -fx-text-fill: #94a3b8; -fx-font-size: 12px;");
 
-        lblProgressDetail = new Label("Ready to start (พร้อมเริ่มทดสอบ)");
+        lblProgressDetail = new Label("Ready to start");
         lblProgressDetail.setStyle("-fx-text-fill: #cbd5e1; -fx-font-size: 12px;");
 
         Region progSpacer = new Region();
         HBox.setHgrow(progSpacer, Priority.ALWAYS);
 
-        // Tags in progress box
-        tagActiveVU = createMetricTag("👥 0 VU", "#60a5fa", "#1e3a8a");
-        tagTotalRequests = createMetricTag("📨 0 Requests", "#c084fc", "#581c87");
-        tagTotalBandwidth = createMetricTag("🌐 0 B", "#38bdf8", "#0369a1");
-        tagAvgBandwidth = createMetricTag("📦 0 B/req", "#34d399", "#065f46");
+        tagActiveVU = createMetricTag("\uD83D\uDC65 0 VU", "#60a5fa", "#1e3a8a");
+        tagTotalRequests = createMetricTag("\uD83D\uDCE8 0 Requests", "#c084fc", "#581c87");
+        tagTotalBandwidth = createMetricTag("\uD83C\uDF10 0 B", "#38bdf8", "#0369a1");
+        tagAvgBandwidth = createMetricTag("\uD83D\uDCE6 0 B/req", "#34d399", "#065f46");
 
-        HBox tagsBox = new HBox(8);
+        HBox tagsBox = new HBox(8, tagActiveVU, tagTotalRequests, tagTotalBandwidth, tagAvgBandwidth);
         tagsBox.setAlignment(Pos.CENTER_LEFT);
-        tagsBox.getChildren().addAll(tagActiveVU, tagTotalRequests, tagTotalBandwidth, tagAvgBandwidth);
 
         lblProgressPercent = new Label("0.0%");
         lblProgressPercent.setStyle("-fx-font-weight: bold; -fx-text-fill: #38bdf8; -fx-font-size: 13px;");
@@ -2807,21 +2487,457 @@ public class MainViewController {
 
         progressBar = new ProgressBar(0.0);
         progressBar.setMaxWidth(Double.MAX_VALUE);
-        progressBar.setPrefHeight(12);
-        progressBar.setStyle("-fx-accent: #3b82f6;");
-        VBox.setVgrow(progressBar, Priority.NEVER);
+        progressBar.setPrefHeight(10);
+        progressBar.setStyle("-fx-accent: #8b5cf6;");
 
         liveProgressBox.getChildren().addAll(progressHeader, progressBar);
 
-        // Real-time Performance Graph (Multi-Metric: VU, Latency, TPS, Failure rate)
+        // Results Sub-Tabs matching Screenshot 8 (Overview | Failure | Detailed Report & SLA)
+        resultsTabPane = new TabPane();
+        resultsTabPane.getStyleClass().add("log-tab-pane");
+        VBox.setVgrow(resultsTabPane, Priority.ALWAYS);
+
+        Tab tabOverview = new Tab("Overview");
+        tabOverview.setClosable(false);
+        tabOverview.setContent(buildOverviewTabContent());
+
+        Tab tabFailure = new Tab("Failure");
+        tabFailure.setClosable(false);
+        tabFailure.setContent(buildFailureTabContent());
+
+        Tab tabDetailed = new Tab("Charts & Report");
+        tabDetailed.setClosable(false);
+        tabDetailed.setContent(buildSummaryReportTab());
+
+        resultsTabPane.getTabs().addAll(tabOverview, tabFailure, tabDetailed);
+
+        mainBox.getChildren().addAll(lblResultsContextBanner, liveProgressBox, resultsTabPane);
+        testResultsOverlay.setCenter(mainBox);
+    }
+
+    private void openResultsOverlayInPane(CaseWorkspacePane hostPane, String title, String bannerText, boolean liveMode) {
+        ensureTestResultsOverlayBuilt();
+        if (activeResultsHostPane != null && activeResultsHostPane != hostPane) {
+            activeResultsHostPane.closeOverlay();
+        }
+        if (standaloneResultsTab != null && hostPane != null && standaloneResultsTab.getContent() == testResultsOverlay) {
+            standaloneResultsTab.setContent(null);
+        }
+        this.activeResultsHostPane = hostPane;
+
+        if (lblResultsTitle != null) lblResultsTitle.setText(title != null ? title : "");
+        if (lblResultsContextBanner != null) lblResultsContextBanner.setText(bannerText != null ? bannerText : "");
+        if (btnOverlayStop != null) {
+            btnOverlayStop.setVisible(liveMode);
+            btnOverlayStop.setManaged(liveMode);
+            btnOverlayStop.setDisable(!liveMode);
+        }
+        if (resultsTabPane != null) {
+            resultsTabPane.setVisible(true);
+            resultsTabPane.getSelectionModel().select(0);
+        }
+
+        if (hostPane != null) {
+            hostPane.showOverlay(testResultsOverlay);
+        } else if (workspaceTabPane != null) {
+            if (standaloneResultsTab == null) {
+                standaloneResultsTab = new Tab("\uD83D\uDCCA Test Results");
+                standaloneResultsTab.setClosable(true);
+                standaloneResultsTab.setOnCloseRequest(e -> selectAdjacentTabBeforeClose(standaloneResultsTab));
+                standaloneResultsTab.setOnClosed(e -> standaloneResultsTab.setContent(null));
+            }
+            standaloneResultsTab.setText("\uD83D\uDCCA " + (title != null && !title.isBlank() ? title : "Test Results"));
+            standaloneResultsTab.setContent(testResultsOverlay);
+            suppressPlusTabCreation = true;
+            try {
+                if (!workspaceTabPane.getTabs().contains(standaloneResultsTab)) {
+                    int plusIdx = workspaceTabPane.getTabs().indexOf(plusTab);
+                    if (plusIdx >= 0) workspaceTabPane.getTabs().add(plusIdx, standaloneResultsTab);
+                    else workspaceTabPane.getTabs().add(standaloneResultsTab);
+                }
+                workspaceTabPane.getSelectionModel().select(standaloneResultsTab);
+            } finally {
+                Platform.runLater(() -> suppressPlusTabCreation = false);
+            }
+        }
+    }
+
+    private void closeTestResultsOverlay() {
+        if (activeResultsHostPane != null) {
+            activeResultsHostPane.closeOverlay();
+            activeResultsHostPane = null;
+        } else if (standaloneResultsTab != null && workspaceTabPane != null && workspaceTabPane.getTabs().contains(standaloneResultsTab)) {
+            selectAdjacentTabBeforeClose(standaloneResultsTab);
+            workspaceTabPane.getTabs().remove(standaloneResultsTab);
+            standaloneResultsTab.setContent(null);
+        }
+    }
+
+    private void openReportViewerForEntry(TestRunStorage.Entry entry, CaseWorkspacePane hostPane, boolean showCharts) {
+        if (entry == null || entry.file == null) return;
+        if (jmeterManager.isRunning()) {
+            showAlert(Alert.AlertType.INFORMATION, "Test Running", "Please wait for the active test run to finish before opening a saved report.");
+            return;
+        }
+        String caseTitle = entry.displayCaseName();
+        String mode = "FUNCTIONAL".equalsIgnoreCase(entry.runMode) ? "Functional" : (entry.loadProfile != null && !entry.loadProfile.isBlank() ? entry.loadProfile : "Fixed");
+        String env = entry.environmentName != null && !entry.environmentName.isBlank() ? entry.environmentName : "Default";
+        String td = entry.testDataName != null && !entry.testDataName.isBlank() ? entry.testDataName : "No Test Data";
+        String banner = env + "  \u2502  " + entry.vus + "VU  ?  " + entry.durationSeconds() + "s  ?  " + mode + "  \u2502  " + td;
+
+        ensureTestResultsOverlayBuilt();
+        selectedSavedRun = entry.file;
+        savedLogPage = 0;
+        if (lblResultsOverlayStatus != null) {
+            lblResultsOverlayStatus.setText(entry.status != null ? entry.status : "SAVED");
+            lblResultsOverlayStatus.getStyleClass().removeAll("status-pill-running");
+            if (!lblResultsOverlayStatus.getStyleClass().contains("status-pill-idle")) {
+                lblResultsOverlayStatus.getStyleClass().add("status-pill-idle");
+            }
+        }
+        openResultsOverlayInPane(hostPane, caseTitle + " (" + entry.timestamp() + ")", banner, false);
+        if (showCharts) resultsTabPane.getSelectionModel().selectLast();
+        resultsTabPane.setVisible(false);
+        lblProgressDetail.setText("Loading saved report...");
+        loadSavedRunIntoResultsOverlay(entry.file);
+    }
+
+    private Node buildOverviewTabContent() {
+        VBox container = new VBox(12);
+        container.setPadding(new Insets(10, 4, 12, 4));
+
+        // 1. Top 4 KPI Cards Row (Screenshot 8 style)
+        Node kpiCards = buildOverviewKpiCards();
+
+        // 2. Real-time Performance Graph
         perfGraphCardNode = buildPerformanceGraphCard();
 
-        // Bottom Tabs: Tab 1: API Summary (แต่ละเส้น), Tab 2: Live Request Stream Log (ทั้งหมด)
+        // 3. Saved Request Pager + Live Log Tabs
+        savedRequestPagerBar = buildSavedRequestPager();
         TabPane logTabPane = buildLiveLogTabPane();
+        logTabPane.setPrefHeight(360);
+        logTabPane.setMinHeight(260);
         VBox.setVgrow(logTabPane, Priority.ALWAYS);
 
-        container.getChildren().addAll(liveProgressBox, perfGraphCardNode, logTabPane);
-        return container;
+        container.getChildren().addAll(kpiCards, perfGraphCardNode, savedRequestPagerBar, logTabPane);
+
+        ScrollPane scroll = new ScrollPane(container);
+        scroll.setFitToWidth(true);
+        scroll.setStyle("-fx-background-color: transparent; -fx-background: transparent; -fx-border-width: 0;");
+        return scroll;
+    }
+
+    private Node buildOverviewKpiCards() {
+        HBox row = new HBox(12);
+        row.setFillHeight(true);
+
+        // Card 1: Request sent + Failure rate Donut Ring
+        HBox card1 = new HBox(14);
+        card1.getStyleClass().add("overview-kpi-card");
+        card1.setAlignment(Pos.CENTER_LEFT);
+        HBox.setHgrow(card1, Priority.ALWAYS);
+
+        VBox c1Left = new VBox(6);
+        Label c1Title = new Label("Request sent");
+        c1Title.setStyle("-fx-text-fill: #e2e8f0; -fx-font-weight: bold; -fx-font-size: 13px;");
+        Label c1Sub1 = new Label("Failed requests");
+        c1Sub1.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 11px;");
+        lblOvFailedReq = new Label("0");
+        lblOvFailedReq.setStyle("-fx-text-fill: #f8fafc; -fx-font-weight: bold; -fx-font-size: 16px;");
+        Label c1Sub2 = new Label("Total Requests");
+        c1Sub2.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 11px;");
+        lblOvTotalReq = new Label("0");
+        lblOvTotalReq.setStyle("-fx-text-fill: #f8fafc; -fx-font-weight: bold; -fx-font-size: 16px;");
+        c1Left.getChildren().addAll(c1Title, c1Sub1, lblOvFailedReq, c1Sub2, lblOvTotalReq);
+
+        Region c1Sp = new Region();
+        HBox.setHgrow(c1Sp, Priority.ALWAYS);
+
+        Pane donutPane = new Pane();
+        donutPane.setPrefSize(86, 86);
+        donutPane.setMinSize(86, 86);
+        donutPane.setMaxSize(86, 86);
+
+        Circle bgRing = new Circle(43, 43, 35);
+        bgRing.setFill(Color.TRANSPARENT);
+        bgRing.setStroke(Color.web("#252d42"));
+        bgRing.setStrokeWidth(7);
+
+        arcFailRing = new Arc(43, 43, 35, 35, 90, 0);
+        arcFailRing.setType(ArcType.OPEN);
+        arcFailRing.setFill(Color.TRANSPARENT);
+        arcFailRing.setStroke(Color.web("#ef4444"));
+        arcFailRing.setStrokeWidth(7);
+        arcFailRing.setStrokeLineCap(StrokeLineCap.ROUND);
+
+        VBox donutCenter = new VBox(1);
+        donutCenter.setAlignment(Pos.CENTER);
+        donutCenter.setPrefSize(86, 86);
+        lblOvFailRatePct = new Label("0.00%");
+        lblOvFailRatePct.setStyle("-fx-text-fill: #f8fafc; -fx-font-weight: bold; -fx-font-size: 12.5px;");
+        Label lblFailSub = new Label("Failure rate");
+        lblFailSub.setStyle("-fx-text-fill: #64748b; -fx-font-size: 9.5px;");
+        donutCenter.getChildren().addAll(lblOvFailRatePct, lblFailSub);
+
+        donutPane.getChildren().addAll(bgRing, arcFailRing, donutCenter);
+        card1.getChildren().addAll(c1Left, c1Sp, donutPane);
+
+        // Card 2: Response Time (Avg / Min / Max)
+        VBox card2 = new VBox(10);
+        card2.getStyleClass().add("overview-kpi-card");
+        HBox.setHgrow(card2, Priority.ALWAYS);
+
+        Label c2Title = new Label("Response Time");
+        c2Title.setStyle("-fx-text-fill: #e2e8f0; -fx-font-weight: bold; -fx-font-size: 13px;");
+
+        HBox c2Top = new HBox(10);
+        c2Top.setAlignment(Pos.CENTER_LEFT);
+        Label c2Icon = new Label("KB");
+        c2Icon.setStyle("-fx-background-color: rgba(139,92,246,0.16); -fx-text-fill: #a78bfa; -fx-background-radius: 16; -fx-min-width: 32; -fx-min-height: 32; -fx-alignment: CENTER; -fx-font-size: 14px;");
+        VBox c2AvgBox = new VBox(2);
+        Label c2AvgSub = new Label("Avg. Resp. Time(ms)");
+        c2AvgSub.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 11px;");
+        lblOvAvgRt = new Label("0.00");
+        lblOvAvgRt.setStyle("-fx-text-fill: #f8fafc; -fx-font-weight: bold; -fx-font-size: 17px;");
+        c2AvgBox.getChildren().addAll(c2AvgSub, lblOvAvgRt);
+        c2Top.getChildren().addAll(c2Icon, c2AvgBox);
+
+        Separator c2Sep = new Separator();
+        HBox c2Bottom = new HBox(24);
+        VBox c2MinBox = new VBox(2);
+        Label c2MinLbl = new Label("Min (ms)");
+        c2MinLbl.setStyle("-fx-text-fill: #64748b; -fx-font-size: 11px;");
+        lblOvMinRt = new Label("0");
+        lblOvMinRt.setStyle("-fx-text-fill: #e2e8f0; -fx-font-weight: bold; -fx-font-size: 14px;");
+        c2MinBox.getChildren().addAll(c2MinLbl, lblOvMinRt);
+
+        VBox c2MaxBox = new VBox(2);
+        Label c2MaxLbl = new Label("Max (ms)");
+        c2MaxLbl.setStyle("-fx-text-fill: #64748b; -fx-font-size: 11px;");
+        lblOvMaxRt = new Label("0");
+        lblOvMaxRt.setStyle("-fx-text-fill: #e2e8f0; -fx-font-weight: bold; -fx-font-size: 14px;");
+        c2MaxBox.getChildren().addAll(c2MaxLbl, lblOvMaxRt);
+        c2Bottom.getChildren().addAll(c2MinBox, c2MaxBox);
+        card2.getChildren().addAll(c2Title, c2Top, c2Sep, c2Bottom);
+
+        // Card 3: TPS (TPS / Min TPS / Max TPS)
+        VBox card3 = new VBox(10);
+        card3.getStyleClass().add("overview-kpi-card");
+        HBox.setHgrow(card3, Priority.ALWAYS);
+
+        Label c3Title = new Label("TPS");
+        c3Title.setStyle("-fx-text-fill: #e2e8f0; -fx-font-weight: bold; -fx-font-size: 13px;");
+
+        HBox c3Top = new HBox(10);
+        c3Top.setAlignment(Pos.CENTER_LEFT);
+        Label c3Icon = new Label("TPS");
+        c3Icon.setStyle("-fx-background-color: rgba(139,92,246,0.16); -fx-text-fill: #a78bfa; -fx-background-radius: 16; -fx-min-width: 32; -fx-min-height: 32; -fx-alignment: CENTER; -fx-font-size: 9.5px; -fx-font-weight: bold;");
+        VBox c3AvgBox = new VBox(2);
+        Label c3AvgSub = new Label("TPS");
+        c3AvgSub.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 11px;");
+        lblOvTps = new Label("0.00");
+        lblOvTps.setStyle("-fx-text-fill: #f8fafc; -fx-font-weight: bold; -fx-font-size: 17px;");
+        c3AvgBox.getChildren().addAll(c3AvgSub, lblOvTps);
+        c3Top.getChildren().addAll(c3Icon, c3AvgBox);
+
+        Separator c3Sep = new Separator();
+        HBox c3Bottom = new HBox(24);
+        VBox c3MinBox = new VBox(2);
+        Label c3MinLbl = new Label("Min TPS");
+        c3MinLbl.setStyle("-fx-text-fill: #64748b; -fx-font-size: 11px;");
+        lblOvMinTps = new Label("0.00");
+        lblOvMinTps.setStyle("-fx-text-fill: #e2e8f0; -fx-font-weight: bold; -fx-font-size: 14px;");
+        c3MinBox.getChildren().addAll(c3MinLbl, lblOvMinTps);
+
+        VBox c3MaxBox = new VBox(2);
+        Label c3MaxLbl = new Label("Max TPS");
+        c3MaxLbl.setStyle("-fx-text-fill: #64748b; -fx-font-size: 11px;");
+        lblOvMaxTps = new Label("0.00");
+        lblOvMaxTps.setStyle("-fx-text-fill: #e2e8f0; -fx-font-weight: bold; -fx-font-size: 14px;");
+        c3MaxBox.getChildren().addAll(c3MaxLbl, lblOvMaxTps);
+        c3Bottom.getChildren().addAll(c3MinBox, c3MaxBox);
+        card3.getChildren().addAll(c3Title, c3Top, c3Sep, c3Bottom);
+
+        // Card 4: Avg. Accepted Traffic + Requests /second
+        VBox card4 = new VBox(14);
+        card4.getStyleClass().add("overview-kpi-card");
+        card4.setAlignment(Pos.CENTER_LEFT);
+        HBox.setHgrow(card4, Priority.ALWAYS);
+
+        HBox c4Row1 = new HBox(10);
+        c4Row1.setAlignment(Pos.CENTER_LEFT);
+        Label c4Icon1 = new Label("KB");
+        c4Icon1.setStyle("-fx-background-color: rgba(139,92,246,0.16); -fx-text-fill: #a78bfa; -fx-background-radius: 16; -fx-min-width: 32; -fx-min-height: 32; -fx-alignment: CENTER; -fx-font-weight: bold;");
+        VBox c4V1 = new VBox(2);
+        Label c4L1 = new Label("Avg. Accepted Traffic");
+        c4L1.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 11px;");
+        lblOvAvgTraffic = new Label("0.00 KB/s");
+        lblOvAvgTraffic.setStyle("-fx-text-fill: #f8fafc; -fx-font-weight: bold; -fx-font-size: 16px;");
+        c4V1.getChildren().addAll(c4L1, lblOvAvgTraffic);
+        c4Row1.getChildren().addAll(c4Icon1, c4V1);
+
+        HBox c4Row2 = new HBox(10);
+        c4Row2.setAlignment(Pos.CENTER_LEFT);
+        Label c4Icon2 = new Label("QPS");
+        c4Icon2.setStyle("-fx-background-color: rgba(139,92,246,0.16); -fx-text-fill: #a78bfa; -fx-background-radius: 16; -fx-min-width: 32; -fx-min-height: 32; -fx-alignment: CENTER; -fx-font-size: 9.5px; -fx-font-weight: bold;");
+        VBox c4V2 = new VBox(2);
+        Label c4L2 = new Label("Requests /second");
+        c4L2.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 11px;");
+        lblOvQps = new Label("0.00");
+        lblOvQps.setStyle("-fx-text-fill: #f8fafc; -fx-font-weight: bold; -fx-font-size: 16px;");
+        c4V2.getChildren().addAll(c4L2, lblOvQps);
+        c4Row2.getChildren().addAll(c4Icon2, c4V2);
+
+        card4.getChildren().addAll(c4Row1, c4Row2);
+
+        row.getChildren().addAll(card1, card2, card3, card4);
+        return row;
+    }
+
+    private Node buildFailureTabContent() {
+        VBox box = new VBox(10);
+        box.setPadding(new Insets(10, 4, 10, 4));
+        VBox.setVgrow(box, Priority.ALWAYS);
+
+        Label hint = new Label("Failed Requests (click any row to inspect Request / Response & Copy cURL)");
+        hint.setStyle("-fx-text-fill: #f87171; -fx-font-weight: bold; -fx-font-size: 12.5px;");
+
+        failedOnlyRecords = new FilteredList<>(liveRecordsList, r -> r != null && !r.isSuccess());
+        tblFailureLogs = new TableView<>(failedOnlyRecords);
+        tblFailureLogs.setPlaceholder(new Label("No failed requests recorded."));
+        VBox.setVgrow(tblFailureLogs, Priority.ALWAYS);
+
+        TableColumn<SampleResultRecord, String> colTime = new TableColumn<>("Time");
+        colTime.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getFormattedTime()));
+        colTime.setPrefWidth(95);
+
+        TableColumn<SampleResultRecord, String> colStep = new TableColumn<>("Test Step");
+        colStep.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getSampleLabel()));
+        colStep.setPrefWidth(250);
+
+        TableColumn<SampleResultRecord, String> colMethod = new TableColumn<>("Method");
+        colMethod.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getMethod()));
+        colMethod.setPrefWidth(75);
+
+        TableColumn<SampleResultRecord, String> colCode = new TableColumn<>("Code");
+        colCode.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getResponseCode()));
+        colCode.setPrefWidth(70);
+
+        TableColumn<SampleResultRecord, String> colLat = new TableColumn<>("Latency");
+        colLat.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getResponseTimeMs() + " ms"));
+        colLat.setPrefWidth(90);
+
+        TableColumn<SampleResultRecord, String> colMsg = new TableColumn<>("Error / Message");
+        colMsg.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getMessage()));
+        colMsg.setPrefWidth(360);
+
+        tblFailureLogs.getColumns().addAll(colTime, colStep, colMethod, colCode, colLat, colMsg);
+        tblFailureLogs.setOnMouseClicked(e -> {
+            SampleResultRecord sel = tblFailureLogs.getSelectionModel().getSelectedItem();
+            if (sel != null) showLiveRequestDetails(sel);
+        });
+
+        box.getChildren().addAll(hint, tblFailureLogs);
+        return box;
+    }
+
+    private void updateOverviewCardsLive(LiveMetricsSnapshot snap) {
+        if (snap == null) return;
+        if (lblOvFailedReq != null) lblOvFailedReq.setText(String.format("%,d", snap.totalErrors));
+        if (lblOvTotalReq != null) lblOvTotalReq.setText(String.format("%,d", snap.totalRequests));
+        if (lblOvFailRatePct != null) lblOvFailRatePct.setText(String.format("%.2f%%", snap.errorRate));
+        if (arcFailRing != null) {
+            double pct = Math.min(100.0, Math.max(0.0, snap.errorRate));
+            arcFailRing.setLength(-360.0 * (pct / 100.0));
+        }
+        if (lblOvAvgRt != null) lblOvAvgRt.setText(String.format("%.2f", snap.avgLatency));
+        long minRt = Long.MAX_VALUE;
+        long maxRt = 0;
+        for (StepSummaryStat s : metricsCollector.getStepSummaries()) {
+            if (s.getCount() > 0) {
+                minRt = Math.min(minRt, s.getMinResponseTime());
+                maxRt = Math.max(maxRt, s.getMaxResponseTime());
+            }
+        }
+        if (lblOvMinRt != null) lblOvMinRt.setText(String.valueOf(minRt == Long.MAX_VALUE ? 0 : minRt));
+        if (lblOvMaxRt != null) lblOvMaxRt.setText(String.valueOf(maxRt));
+
+        double minTps = Double.MAX_VALUE;
+        double maxTps = snap.currentTps;
+        for (PerfDataPoint p : perfHistory) {
+            if (p.tps > 0 && p.tps < minTps) minTps = p.tps;
+            if (p.tps > maxTps) maxTps = p.tps;
+        }
+        if (minTps == Double.MAX_VALUE) minTps = snap.currentTps;
+        if (lblOvTps != null) lblOvTps.setText(String.format("%.2f", snap.currentTps));
+        if (lblOvMinTps != null) lblOvMinTps.setText(String.format("%.2f", minTps));
+        if (lblOvMaxTps != null) lblOvMaxTps.setText(String.format("%.2f", maxTps));
+
+        double kbps = (snap.totalBytes / 1024.0) / Math.max(1L, snap.elapsedSeconds);
+        if (lblOvAvgTraffic != null) lblOvAvgTraffic.setText(String.format("%.2f KB/s", kbps));
+        if (lblOvQps != null) lblOvQps.setText(String.format("%.2f", snap.overallTps));
+    }
+
+    private void updateOverviewCardsFromReport(JMeterReportData data) {
+        if (data == null) return;
+        if (lblOvFailedReq != null) lblOvFailedReq.setText(String.format("%,d", data.getTotalFail()));
+        if (lblOvTotalReq != null) lblOvTotalReq.setText(String.format("%,d", data.getTotalSamples()));
+        if (lblOvFailRatePct != null) lblOvFailRatePct.setText(String.format("%.2f%%", data.getFailPct()));
+        if (arcFailRing != null) {
+            double pct = Math.min(100.0, Math.max(0.0, data.getFailPct()));
+            arcFailRing.setLength(-360.0 * (pct / 100.0));
+        }
+        if (lblOvAvgRt != null) lblOvAvgRt.setText(String.format("%.2f", data.getAvgLatency()));
+
+        long minRt = 0;
+        long maxRt = 0;
+        if (data.getTotalRow() != null) {
+            minRt = data.getTotalRow().getMin();
+            maxRt = data.getTotalRow().getMax();
+        } else if (!data.getRows().isEmpty()) {
+            long mn = Long.MAX_VALUE;
+            long mx = 0;
+            for (JMeterSummaryRow r : data.getRows()) {
+                mn = Math.min(mn, r.getMin());
+                mx = Math.max(mx, r.getMax());
+            }
+            minRt = mn == Long.MAX_VALUE ? 0 : mn;
+            maxRt = mx;
+        }
+        if (lblOvMinRt != null) lblOvMinRt.setText(String.valueOf(minRt));
+        if (lblOvMaxRt != null) lblOvMaxRt.setText(String.valueOf(maxRt));
+
+        double minTps = Double.MAX_VALUE;
+        double maxTps = data.getOverallTps();
+        for (PerfDataPoint p : perfHistory) {
+            if (p.tps > 0 && p.tps < minTps) minTps = p.tps;
+            if (p.tps > maxTps) maxTps = p.tps;
+        }
+        if (minTps == Double.MAX_VALUE) minTps = data.getOverallTps();
+        if (lblOvTps != null) lblOvTps.setText(String.format("%.2f", data.getOverallTps()));
+        if (lblOvMinTps != null) lblOvMinTps.setText(String.format("%.2f", minTps));
+        if (lblOvMaxTps != null) lblOvMaxTps.setText(String.format("%.2f", maxTps));
+
+        if (lblOvAvgTraffic != null) lblOvAvgTraffic.setText(String.format("%.2f KB/s", data.getReceivedKBps()));
+        if (lblOvQps != null) lblOvQps.setText(String.format("%.2f", data.getOverallTps()));
+    }
+
+    private Node buildSavedRequestPager() {
+        Button previous = new Button("Previous Requests");
+        Button next = new Button("Next Requests");
+        previous.getStyleClass().add("btn-secondary");
+        next.getStyleClass().add("btn-secondary");
+        previous.setOnAction(e -> {
+            if (!jmeterManager.isRunning() && activeRun == null && savedLogPage > 0) { savedLogPage--; loadSavedMonitor(); }
+        });
+        next.setOnAction(e -> {
+            if (!jmeterManager.isRunning() && activeRun == null && (long) (savedLogPage + 1) * 500 < savedRequestCount) {
+                savedLogPage++; loadSavedMonitor();
+            }
+        });
+        lblSavedLogPage = new Label();
+        lblSavedLogPage.setWrapText(true);
+        return new HBox(10, previous, next, lblSavedLogPage);
     }
 
     private void toggleLiveTabExpand() {
@@ -2896,12 +3012,12 @@ public class MainViewController {
         Button btnRefresh = new Button("🔄 Refresh");
         btnRefresh.getStyleClass().add("btn-action-small");
         btnRefresh.setOnAction(e -> refreshLiveSummary());
-
         btnExpandSummary = new Button(isLiveTabExpanded ? "🗗 ย่อขนาด" : "⛶ ขยายเต็มหน้า");
         btnExpandSummary.getStyleClass().add("btn-secondary");
         btnExpandSummary.setOnAction(e -> toggleLiveTabExpand());
 
         topRow.getChildren().addAll(lblApiSummaryTitle, sp, btnExportCsv, btnRefresh, btnExpandSummary);
+
 
         TableView<StepSummaryStat> tblLiveSummary = new TableView<>(liveSummaryList);
         VBox.setVgrow(tblLiveSummary, Priority.ALWAYS);
@@ -3008,9 +3124,30 @@ public class MainViewController {
         Region sp = new Region();
         HBox.setHgrow(sp, Priority.ALWAYS);
 
+        btnExpandAllTree = new Button("📂 ขยายทั้งหมด");
+        btnExpandAllTree.getStyleClass().add("btn-secondary");
+        btnExpandAllTree.setVisible(false);
+        btnExpandAllTree.setManaged(false);
+        btnExpandAllTree.setOnAction(e -> setTreeItemExpanded(liveTreeRoot, true));
+
+        btnCollapseAllTree = new Button("📁 ยุบทั้งหมด");
+        btnCollapseAllTree.getStyleClass().add("btn-secondary");
+        btnCollapseAllTree.setVisible(false);
+        btnCollapseAllTree.setManaged(false);
+        btnCollapseAllTree.setOnAction(e -> {
+            if (liveTreeRoot != null) {
+                for (TreeItem<?> child : liveTreeRoot.getChildren()) {
+                    setTreeItemExpanded(child, false);
+                }
+            }
+        });
+
         Button btnClearLogs = new Button("🗑 Clear Logs");
         btnClearLogs.getStyleClass().add("btn-secondary");
-        btnClearLogs.setOnAction(e -> liveRecordsList.clear());
+        btnClearLogs.setOnAction(e -> {
+            liveRecordsList.clear();
+            clearLiveLogTree();
+        });
 
         btnExpandLogs = new Button(isLiveTabExpanded ? "🗗 ย่อขนาด" : "⛶ ขยายเต็มหน้า");
         btnExpandLogs.getStyleClass().add("btn-secondary");
@@ -3018,7 +3155,7 @@ public class MainViewController {
 
         lblLiveLogFilterInfo = new Label();
         lblLiveLogFilterInfo.setStyle("-fx-text-fill: #38bdf8; -fx-font-size: 11px; -fx-font-weight: bold;");
-        topRow.getChildren().addAll(filterBox, lblLiveLogFilterInfo, sp, btnClearLogs, btnExpandLogs);
+        topRow.getChildren().addAll(filterBox, lblLiveLogFilterInfo, sp, btnExpandAllTree, btnCollapseAllTree, btnClearLogs, btnExpandLogs);
 
         tblLiveLogs = new TableView<>(filteredLiveRecords);
         VBox.setVgrow(tblLiveLogs, Priority.ALWAYS);
@@ -3132,7 +3269,15 @@ public class MainViewController {
             }
         });
 
-        box.getChildren().addAll(topRow, tblLiveLogs);
+        treeTableLiveLogs = buildLiveLogTreeTableView();
+        treeTableLiveLogs.setVisible(false);
+        treeTableLiveLogs.setManaged(false);
+        VBox.setVgrow(treeTableLiveLogs, Priority.ALWAYS);
+
+        liveTableStack = new StackPane(tblLiveLogs, treeTableLiveLogs);
+        VBox.setVgrow(liveTableStack, Priority.ALWAYS);
+
+        box.getChildren().addAll(topRow, liveTableStack);
         return box;
     }
 
@@ -3143,10 +3288,11 @@ public class MainViewController {
         tagFilterAll = createLogFilterTag("All", LiveLogFilter.ALL);
         tagFilterPassed = createLogFilterTag("Passed", LiveLogFilter.PASSED);
         tagFilterFailed = createLogFilterTag("Failed", LiveLogFilter.FAILED);
+        tagFilterTree = createLogFilterTag("Tree (Loop / Case)", LiveLogFilter.TREE);
 
         updateLogFilterTagStyles();
 
-        hbox.getChildren().addAll(tagFilterAll, tagFilterPassed, tagFilterFailed);
+        hbox.getChildren().addAll(tagFilterAll, tagFilterPassed, tagFilterFailed, tagFilterTree);
         return hbox;
     }
 
@@ -3162,10 +3308,11 @@ public class MainViewController {
     }
 
     private void updateLogFilterTagStyles() {
-        if (tagFilterAll == null || tagFilterPassed == null || tagFilterFailed == null) return;
+        if (tagFilterAll == null || tagFilterPassed == null || tagFilterFailed == null || tagFilterTree == null) return;
         styleFilterTag(tagFilterAll, currentLiveLogFilter == LiveLogFilter.ALL);
         styleFilterTag(tagFilterPassed, currentLiveLogFilter == LiveLogFilter.PASSED);
         styleFilterTag(tagFilterFailed, currentLiveLogFilter == LiveLogFilter.FAILED);
+        styleFilterTag(tagFilterTree, currentLiveLogFilter == LiveLogFilter.TREE);
     }
 
     private void styleFilterTag(Label tag, boolean isActive) {
@@ -3197,12 +3344,35 @@ public class MainViewController {
     }
 
     private void applyCombinedLiveLogFilter() {
+        boolean isTree = (currentLiveLogFilter == LiveLogFilter.TREE);
+        if (tblLiveLogs != null) {
+            tblLiveLogs.setVisible(!isTree);
+            tblLiveLogs.setManaged(!isTree);
+        }
+        if (treeTableLiveLogs != null) {
+            treeTableLiveLogs.setVisible(isTree);
+            treeTableLiveLogs.setManaged(isTree);
+        }
+        if (btnExpandAllTree != null) {
+            btnExpandAllTree.setVisible(isTree);
+            btnExpandAllTree.setManaged(isTree);
+        }
+        if (btnCollapseAllTree != null) {
+            btnCollapseAllTree.setVisible(isTree);
+            btnCollapseAllTree.setManaged(isTree);
+        }
+
+        if (isTree) {
+            rebuildLiveLogTree();
+            return;
+        }
+
         filteredLiveRecords.setPredicate(record -> {
             // 1. Status Filter
             boolean statusMatch = switch (currentLiveLogFilter) {
                 case PASSED -> record.isSuccess();
                 case FAILED -> !record.isSuccess();
-                case ALL -> true;
+                case ALL, TREE -> true;
             };
             if (!statusMatch) return false;
 
@@ -3221,6 +3391,409 @@ public class MainViewController {
         if (!filteredLiveRecords.isEmpty()) {
             tblLiveLogs.scrollTo(filteredLiveRecords.size() - 1);
         }
+    }
+
+    private TreeTableView<TreeLogItem> buildLiveLogTreeTableView() {
+        liveTreeRoot = new TreeItem<>(new TreeLogItem(TreeLogItem.Type.ROOT, "Root"));
+        liveTreeRoot.setExpanded(true);
+
+        TreeTableView<TreeLogItem> treeTable = new TreeTableView<>(liveTreeRoot);
+        treeTable.setShowRoot(false);
+        treeTable.getStyleClass().add("live-tree-table");
+
+        // Column 1: Time
+        TreeTableColumn<TreeLogItem, String> colTime = new TreeTableColumn<>("Time");
+        colTime.setCellValueFactory(p -> new SimpleStringProperty(p.getValue().getValue().getTimeFormatted()));
+        colTime.setPrefWidth(90);
+
+        // Column 2: Test Structure / Step
+        TreeTableColumn<TreeLogItem, String> colStructure = new TreeTableColumn<>("Structure / Test Step");
+        colStructure.setCellValueFactory(p -> new SimpleStringProperty(p.getValue().getValue().getName()));
+        colStructure.setCellFactory(col -> new TreeTableCell<>() {
+            @Override
+            protected void updateItem(String item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setText(null);
+                    setGraphic(null);
+                    setStyle("");
+                } else {
+                    setText(item);
+                    TreeTableRow<TreeLogItem> row = getTreeTableRow();
+                    TreeLogItem node = (row != null && row.getItem() != null) ? row.getItem() : null;
+                    if (node != null) {
+                        switch (node.getType()) {
+                            case LOOP -> setStyle("-fx-text-fill: #38bdf8; -fx-font-weight: bold; -fx-font-size: 12.5px;");
+                            case MODULE -> setStyle("-fx-text-fill: #f8fafc; -fx-font-weight: bold; -fx-font-size: 12px;");
+                            case CASE -> setStyle("-fx-text-fill: #e2e8f0; -fx-font-weight: 600; -fx-font-size: 11.5px;");
+                            case STEP -> setStyle("-fx-text-fill: #cbd5e1; -fx-font-weight: normal; -fx-font-size: 11.5px;");
+                            default -> setStyle("-fx-text-fill: #94a3b8;");
+                        }
+                    } else {
+                        setStyle("-fx-text-fill: #e2e8f0;");
+                    }
+                }
+            }
+        });
+        colStructure.setPrefWidth(280);
+
+        // Column 3: Method / Count
+        TreeTableColumn<TreeLogItem, String> colMethod = new TreeTableColumn<>("Method");
+        colMethod.setCellValueFactory(p -> new SimpleStringProperty(p.getValue().getValue().getMethod()));
+        colMethod.setCellFactory(col -> new TreeTableCell<>() {
+            @Override
+            protected void updateItem(String item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setText(null);
+                    setStyle("");
+                } else {
+                    setText(item);
+                    TreeTableRow<TreeLogItem> row = getTreeTableRow();
+                    TreeLogItem node = (row != null && row.getItem() != null) ? row.getItem() : null;
+                    if (node != null && node.getType() == TreeLogItem.Type.STEP) {
+                        if ("GET".equalsIgnoreCase(item)) {
+                            setStyle("-fx-text-fill: #34d399; -fx-font-weight: bold;");
+                        } else if ("POST".equalsIgnoreCase(item)) {
+                            setStyle("-fx-text-fill: #fbbf24; -fx-font-weight: bold;");
+                        } else if ("PUT".equalsIgnoreCase(item)) {
+                            setStyle("-fx-text-fill: #60a5fa; -fx-font-weight: bold;");
+                        } else if ("DELETE".equalsIgnoreCase(item)) {
+                            setStyle("-fx-text-fill: #f87171; -fx-font-weight: bold;");
+                        } else {
+                            setStyle("-fx-text-fill: #a78bfa; -fx-font-weight: bold;");
+                        }
+                    } else {
+                        setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 11px;");
+                    }
+                }
+            }
+        });
+        colMethod.setPrefWidth(85);
+
+        // Column 4: Code
+        TreeTableColumn<TreeLogItem, String> colCode = new TreeTableColumn<>("Code");
+        colCode.setCellValueFactory(p -> new SimpleStringProperty(p.getValue().getValue().getResponseCode()));
+        colCode.setPrefWidth(60);
+
+        // Column 5: Status
+        TreeTableColumn<TreeLogItem, String> colStatus = new TreeTableColumn<>("Status");
+        colStatus.setCellValueFactory(p -> new SimpleStringProperty(p.getValue().getValue().getStatus()));
+        colStatus.setCellFactory(col -> new TreeTableCell<>() {
+            @Override
+            protected void updateItem(String item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setText(null);
+                    setStyle("");
+                } else {
+                    setText(item);
+                    if (item.contains("FAIL")) {
+                        setStyle("-fx-text-fill: #f87171; -fx-font-weight: bold;");
+                    } else {
+                        setStyle("-fx-text-fill: #34d399; -fx-font-weight: bold;");
+                    }
+                }
+            }
+        });
+        colStatus.setPrefWidth(105);
+
+        // Column 6: Latency / Time (ใช้เวลาเท่าไหร่)
+        TreeTableColumn<TreeLogItem, String> colLatency = new TreeTableColumn<>("Latency / Time");
+        colLatency.setCellValueFactory(p -> {
+            TreeLogItem node = p.getValue().getValue();
+            if (node.getType() == TreeLogItem.Type.STEP) {
+                return new SimpleStringProperty(node.getLatency() + " ms");
+            } else {
+                long lat = node.getLatency();
+                if (lat >= 1000) {
+                    return new SimpleStringProperty(String.format("%.2f s", lat / 1000.0));
+                } else {
+                    return new SimpleStringProperty(lat + " ms");
+                }
+            }
+        });
+        colLatency.setCellFactory(col -> new TreeTableCell<>() {
+            @Override
+            protected void updateItem(String item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setText(null);
+                    setStyle("");
+                } else {
+                    setText(item);
+                    TreeTableRow<TreeLogItem> row = getTreeTableRow();
+                    TreeLogItem node = (row != null && row.getItem() != null) ? row.getItem() : null;
+                    if (node != null && node.getType() != TreeLogItem.Type.STEP) {
+                        setStyle("-fx-text-fill: #fde047; -fx-font-weight: bold;");
+                    } else {
+                        setStyle("-fx-text-fill: #e2e8f0;");
+                    }
+                }
+            }
+        });
+        colLatency.setPrefWidth(110);
+
+        // Column 7: res_time_status
+        TreeTableColumn<TreeLogItem, String> colResTimeStatus = new TreeTableColumn<>("res_time_status");
+        colResTimeStatus.setCellValueFactory(p -> new SimpleStringProperty(p.getValue().getValue().getResTimeStatus()));
+        colResTimeStatus.setCellFactory(col -> new TreeTableCell<>() {
+            @Override
+            protected void updateItem(String item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setText(null);
+                    setStyle("");
+                } else {
+                    setText(item);
+                    if (item.startsWith("PASS")) {
+                        setStyle("-fx-text-fill: #34d399; -fx-font-weight: bold;");
+                    } else {
+                        setStyle("-fx-text-fill: #f87171; -fx-font-weight: bold;");
+                    }
+                }
+            }
+        });
+        colResTimeStatus.setPrefWidth(125);
+
+        // Column 8: Bandwidth (กินแบนวิทเท่าไหร่)
+        TreeTableColumn<TreeLogItem, String> colBandwidth = new TreeTableColumn<>("Bandwidth");
+        colBandwidth.setCellValueFactory(p -> new SimpleStringProperty(formatBytes(p.getValue().getValue().getBytes())));
+        colBandwidth.setCellFactory(col -> new TreeTableCell<>() {
+            @Override
+            protected void updateItem(String item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setText(null);
+                    setStyle("");
+                } else {
+                    setText(item);
+                    TreeTableRow<TreeLogItem> row = getTreeTableRow();
+                    TreeLogItem node = (row != null && row.getItem() != null) ? row.getItem() : null;
+                    if (node != null && node.getType() != TreeLogItem.Type.STEP) {
+                        setStyle("-fx-text-fill: #38bdf8; -fx-font-weight: bold;");
+                    } else {
+                        setStyle("-fx-text-fill: #94a3b8;");
+                    }
+                }
+            }
+        });
+        colBandwidth.setPrefWidth(105);
+
+        treeTable.getColumns().addAll(colTime, colStructure, colMethod, colCode, colStatus, colLatency, colResTimeStatus, colBandwidth);
+
+        treeTable.setOnMouseClicked(event -> {
+            if (event.getClickCount() == 1) {
+                TreeItem<TreeLogItem> selected = treeTable.getSelectionModel().getSelectedItem();
+                if (selected != null && selected.getValue() != null && selected.getValue().getRecord() != null) {
+                    showLiveRequestDetails(selected.getValue().getRecord());
+                }
+            }
+        });
+
+        return treeTable;
+    }
+
+    private void rebuildLiveLogTree() {
+        clearLiveLogTree();
+        for (SampleResultRecord record : liveRecordsList) {
+            if (timeFilterStartSec != null && timeFilterEndSec != null) {
+                long minSec = Math.min(timeFilterStartSec, timeFilterEndSec);
+                long maxSec = Math.max(timeFilterStartSec, timeFilterEndSec);
+                long recSec = record.getTimestamp() / 1000;
+                if (recSec < minSec || recSec > maxSec) {
+                    continue;
+                }
+            }
+            addRecordToTree(record, false);
+        }
+        if (treeTableLiveLogs != null) {
+            treeTableLiveLogs.refresh();
+        }
+    }
+
+    private void clearLiveLogTree() {
+        if (liveTreeRoot != null) {
+            liveTreeRoot.getChildren().clear();
+        }
+        treeLoopMap.clear();
+        treeModuleMap.clear();
+        treeCaseMap.clear();
+        if (treeTableLiveLogs != null) {
+            treeTableLiveLogs.refresh();
+        }
+    }
+
+    private void addRecordToTree(SampleResultRecord record, boolean autoScroll) {
+        if (liveTreeRoot == null) return;
+
+        // 1. Thread and Loop parsing
+        String threadName = record.getThreadName() != null ? record.getThreadName().trim() : "";
+        String threadId = "1";
+        String loopId = "1";
+
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile(".*?(\\d+)-(\\d+)").matcher(threadName);
+        if (m.find()) {
+            threadId = m.group(1);
+            loopId = m.group(2);
+        } else {
+            java.util.regex.Matcher mSingle = java.util.regex.Pattern.compile("(\\d+)").matcher(threadName);
+            if (mSingle.find()) {
+                threadId = mSingle.group(1);
+            }
+        }
+
+        int configuredThreads = currentRunVUserConfig != null ? currentRunVUserConfig.getThreadCount() : 1;
+
+        String loopTitle = (configuredThreads > 1)
+                ? "🔁 Loop " + loopId + " (VU " + threadId + ")"
+                : "🔁 Loop " + loopId;
+        String loopKey = "L_" + threadId + "_" + loopId;
+
+        // Get or create Loop item
+        TreeItem<TreeLogItem> loopItem = treeLoopMap.get(loopKey);
+        if (loopItem == null) {
+            TreeLogItem loopLog = new TreeLogItem(TreeLogItem.Type.LOOP, loopTitle);
+            loopItem = new TreeItem<>(loopLog);
+            loopItem.setExpanded(true);
+            liveTreeRoot.getChildren().add(loopItem);
+            treeLoopMap.put(loopKey, loopItem);
+        }
+
+        // 2. Parse Module (กลุ่มของ case), Case (ชุดของ case), and Step Name
+        String rawLabel = record.getSampleLabel() != null ? record.getSampleLabel().trim() : "Unnamed Step";
+        String moduleName = "📁 Default Group";
+        String caseName = "📑 Default Case";
+        String stepName = rawLabel;
+
+        if (rawLabel.startsWith("[") && rawLabel.contains("]")) {
+            int closeIdx = rawLabel.indexOf("]");
+            String bracket = rawLabel.substring(1, closeIdx);
+            stepName = rawLabel.substring(closeIdx + 1).trim();
+            if (stepName.isEmpty()) stepName = rawLabel;
+
+            if (bracket.contains(" > ")) {
+                String[] parts = bracket.split(" > ", 2);
+                moduleName = "📁 " + parts[0].trim();
+                caseName = "📑 " + parts[1].trim();
+            } else {
+                moduleName = "📁 " + bracket.trim();
+            }
+        }
+
+        // Get or create Module item
+        String moduleKey = loopKey + "/" + moduleName;
+        TreeItem<TreeLogItem> moduleItem = treeModuleMap.get(moduleKey);
+        if (moduleItem == null) {
+            TreeLogItem modLog = new TreeLogItem(TreeLogItem.Type.MODULE, moduleName);
+            moduleItem = new TreeItem<>(modLog);
+            moduleItem.setExpanded(true);
+            loopItem.getChildren().add(moduleItem);
+            treeModuleMap.put(moduleKey, moduleItem);
+        }
+
+        // Get or create Case item
+        String caseKey = moduleKey + "/" + caseName;
+        TreeItem<TreeLogItem> caseItem = treeCaseMap.get(caseKey);
+        if (caseItem == null) {
+            TreeLogItem caseLog = new TreeLogItem(TreeLogItem.Type.CASE, caseName);
+            caseItem = new TreeItem<>(caseLog);
+            caseItem.setExpanded(true);
+            moduleItem.getChildren().add(caseItem);
+            treeCaseMap.put(caseKey, caseItem);
+        }
+
+        // 3. Create Step item
+        TreeLogItem stepLog = new TreeLogItem(TreeLogItem.Type.STEP, "🌐 " + stepName);
+        stepLog.setMethod(record.getMethod());
+        stepLog.setResponseCode(record.getResponseCode());
+        stepLog.setStatus(record.isSuccess() ? "PASS" : "FAIL");
+        stepLog.setLatency(record.getResponseTimeMs());
+        stepLog.setBytes(record.getBytes());
+        stepLog.setTimeFormatted(record.getFormattedTime());
+        stepLog.setResTimeStatus(record.getResTimeStatus());
+        stepLog.setRecord(record);
+
+        TreeItem<TreeLogItem> stepItem = new TreeItem<>(stepLog);
+        caseItem.getChildren().add(stepItem);
+
+        // 4. Aggregate metrics up to Case, Module, and Loop
+        caseItem.getValue().aggregate(record);
+        moduleItem.getValue().aggregate(record);
+        loopItem.getValue().aggregate(record);
+
+        if (autoScroll && treeTableLiveLogs != null && currentLiveLogFilter == LiveLogFilter.TREE) {
+            int row = treeTableLiveLogs.getRow(stepItem);
+            if (row >= 0) {
+                treeTableLiveLogs.scrollTo(row);
+            }
+        }
+    }
+
+    private void setTreeItemExpanded(TreeItem<?> item, boolean expanded) {
+        if (item == null) return;
+        item.setExpanded(expanded);
+        for (TreeItem<?> child : item.getChildren()) {
+            setTreeItemExpanded(child, expanded);
+        }
+    }
+
+    public static class TreeLogItem {
+        public enum Type { ROOT, LOOP, MODULE, CASE, STEP }
+
+        private final Type type;
+        private final String name;
+        private String method = "";
+        private String responseCode = "";
+        private String status = "";
+        private long latency = 0;
+        private long bytes = 0;
+        private String timeFormatted = "";
+        private String resTimeStatus = "";
+        private SampleResultRecord record = null;
+        private int totalRequests = 0;
+        private int failedRequests = 0;
+
+        public TreeLogItem(Type type, String name) {
+            this.type = type;
+            this.name = name;
+        }
+
+        public void aggregate(SampleResultRecord r) {
+            this.totalRequests++;
+            if (!r.isSuccess()) {
+                this.failedRequests++;
+            }
+            this.latency += r.getResponseTimeMs();
+            this.bytes += r.getBytes();
+            if (this.failedRequests == 0) {
+                this.status = "PASS (" + this.totalRequests + "/" + this.totalRequests + ")";
+            } else {
+                this.status = "FAIL (" + (this.totalRequests - this.failedRequests) + "/" + this.totalRequests + ")";
+            }
+            this.method = this.totalRequests + (this.totalRequests == 1 ? " req" : " reqs");
+        }
+
+        public Type getType() { return type; }
+        public String getName() { return name; }
+        public String getMethod() { return method; }
+        public void setMethod(String method) { this.method = method; }
+        public String getResponseCode() { return responseCode; }
+        public void setResponseCode(String responseCode) { this.responseCode = responseCode; }
+        public String getStatus() { return status; }
+        public void setStatus(String status) { this.status = status; }
+        public long getLatency() { return latency; }
+        public void setLatency(long latency) { this.latency = latency; }
+        public long getBytes() { return bytes; }
+        public void setBytes(long bytes) { this.bytes = bytes; }
+        public String getTimeFormatted() { return timeFormatted; }
+        public void setTimeFormatted(String timeFormatted) { this.timeFormatted = timeFormatted; }
+        public String getResTimeStatus() { return resTimeStatus; }
+        public void setResTimeStatus(String resTimeStatus) { this.resTimeStatus = resTimeStatus; }
+        public SampleResultRecord getRecord() { return record; }
+        public void setRecord(SampleResultRecord record) { this.record = record; }
+        public int getTotalRequests() { return totalRequests; }
+        public int getFailedRequests() { return failedRequests; }
     }
 
     private Node buildPerformanceGraphCard() {
@@ -3266,7 +3839,7 @@ public class MainViewController {
         badgeBoxVU = createLegendBadge("VU", "VU", "#94a3b8", lblLegendVU);
         badgeBoxLat = createLegendBadge("LAT", "Avg. Resp. Time", "#06b6d4", lblLegendLat);
         badgeBoxTps = createLegendBadge("TPS", "TPS", "#3b82f6", lblLegendTps);
-        badgeBoxFail = createLegendBadge("FAIL", "Failure rate", "#a855f7", lblLegendFail);
+        badgeBoxFail = createLegendBadge("FAIL", "Failure rate", "#ef4444", lblLegendFail);
 
         header.getChildren().addAll(title, pillTimeFilter, spacer, badgeBoxAll, badgeBoxVU, badgeBoxLat, badgeBoxTps, badgeBoxFail);
 
@@ -3348,6 +3921,11 @@ public class MainViewController {
         seriesFailure = new XYChart.Series<>();
         seriesFailure.setName("Failure rate");
 
+        bindSeriesStyle(seriesVU, "series-line-vu", "#94a3b8");
+        bindSeriesStyle(seriesLatency, "series-line-lat", "#06b6d4");
+        bindSeriesStyle(seriesTps, "series-line-tps", "#3b82f6");
+        bindSeriesStyle(seriesFailure, "series-line-fail", "#ef4444");
+
         performanceChart.getData().addAll(seriesVU, seriesLatency, seriesTps, seriesFailure);
 
         // Right multi-axis label columns (matching Image 2)
@@ -3362,7 +3940,7 @@ public class MainViewController {
             rightGrid.getRowConstraints().add(rc);
         }
 
-        // Column 0: Latency (Cyan), Column 1: TPS (Blue), Column 2: Failure rate (Purple)
+        // Column 0: Latency (Cyan), Column 1: TPS (Blue), Column 2: Failure rate (Red)
         for (int i = 0; i < 6; i++) {
             lblsLatTicks[i] = new Label("0 ms");
             lblsLatTicks[i].setStyle("-fx-text-fill: #06b6d4; -fx-font-size: 10px; -fx-font-family: monospace;");
@@ -3373,7 +3951,7 @@ public class MainViewController {
             rightGrid.add(lblsTpsTicks[i], 1, 5 - i);
 
             lblsFailTicks[i] = new Label("0%");
-            lblsFailTicks[i].setStyle("-fx-text-fill: #a855f7; -fx-font-size: 10px; -fx-font-family: monospace;");
+            lblsFailTicks[i].setStyle("-fx-text-fill: #ef4444; -fx-font-size: 10px; -fx-font-family: monospace;");
             rightGrid.add(lblsFailTicks[i], 2, 5 - i);
         }
 
@@ -3534,7 +4112,7 @@ public class MainViewController {
         updateBadgeStyle(badgeBoxVU, "VU", "#94a3b8", lblLegendVU);
         updateBadgeStyle(badgeBoxLat, "LAT", "#06b6d4", lblLegendLat);
         updateBadgeStyle(badgeBoxTps, "TPS", "#3b82f6", lblLegendTps);
-        updateBadgeStyle(badgeBoxFail, "FAIL", "#a855f7", lblLegendFail);
+        updateBadgeStyle(badgeBoxFail, "FAIL", "#ef4444", lblLegendFail);
     }
 
     private boolean isMetricActive(String metricKey) {
@@ -3626,22 +4204,32 @@ public class MainViewController {
         seriesTps.getData().setAll(listTps);
         seriesFailure.getData().setAll(listFail);
 
-        if (seriesVU.getNode() != null) {
-            seriesVU.getNode().setVisible(filterShowVU);
-            seriesVU.getNode().setManaged(filterShowVU);
+        applySeriesNodeStyle(seriesVU, "series-line-vu", "#94a3b8", filterShowVU);
+        applySeriesNodeStyle(seriesLatency, "series-line-lat", "#06b6d4", filterShowLat);
+        applySeriesNodeStyle(seriesTps, "series-line-tps", "#3b82f6", filterShowTps);
+        applySeriesNodeStyle(seriesFailure, "series-line-fail", "#ef4444", filterShowFail);
+    }
+
+    private void bindSeriesStyle(XYChart.Series<Number, Number> series, String styleClass, String colorHex) {
+        series.nodeProperty().addListener((obs, oldVal, node) -> {
+            if (node != null) {
+                if (!node.getStyleClass().contains(styleClass)) {
+                    node.getStyleClass().add(styleClass);
+                }
+                node.setStyle("-fx-stroke: " + colorHex + " !important; -fx-stroke-width: 2.2px !important;");
+            }
+        });
+    }
+
+    private void applySeriesNodeStyle(XYChart.Series<Number, Number> series, String styleClass, String colorHex, boolean visible) {
+        if (series == null || series.getNode() == null) return;
+        Node node = series.getNode();
+        node.setVisible(visible);
+        node.setManaged(visible);
+        if (!node.getStyleClass().contains(styleClass)) {
+            node.getStyleClass().add(styleClass);
         }
-        if (seriesLatency.getNode() != null) {
-            seriesLatency.getNode().setVisible(filterShowLat);
-            seriesLatency.getNode().setManaged(filterShowLat);
-        }
-        if (seriesTps.getNode() != null) {
-            seriesTps.getNode().setVisible(filterShowTps);
-            seriesTps.getNode().setManaged(filterShowTps);
-        }
-        if (seriesFailure.getNode() != null) {
-            seriesFailure.getNode().setVisible(filterShowFail);
-            seriesFailure.getNode().setManaged(filterShowFail);
-        }
+        node.setStyle("-fx-stroke: " + colorHex + " !important; -fx-stroke-width: 2.2px !important;");
     }
 
     private void updateRightAxisLabels() {
@@ -3749,35 +4337,536 @@ public class MainViewController {
         Dialog<ButtonType> dialog = new Dialog<>();
         dialog.initOwner(primaryStage);
         dialog.setTitle("Request / Response Details");
-        dialog.setHeaderText(record.getSampleLabel() + " | " + record.getMethod() + " | " + record.getResponseCode());
+        dialog.getDialogPane().getStyleClass().add("postman-detail-dialog");
 
-        TabPane tabs = new TabPane();
-        Tab requestTab = new Tab("Request");
-        requestTab.setClosable(false);
-        TextArea request = new TextArea("URL:\n" + record.getUrl()
-                + "\n\nHeaders:\n" + emptyAsNone(record.getRequestHeaders())
-                + "\n\nBody / Sampler Data:\n" + emptyAsNone(record.getRequestBody()));
-        request.setEditable(false);
-        request.setWrapText(false);
-        requestTab.setContent(request);
+        // Top Header: METHOD + URL (TextField for select & copy) + Copy Button
+        Label methodLbl = new Label(record.getMethod());
+        String mColor = "#10b981"; // GET
+        if ("POST".equalsIgnoreCase(record.getMethod())) mColor = "#f59e0b";
+        else if ("PUT".equalsIgnoreCase(record.getMethod())) mColor = "#3b82f6";
+        else if ("DELETE".equalsIgnoreCase(record.getMethod())) mColor = "#ef4444";
+        methodLbl.setStyle("-fx-font-weight: bold; -fx-font-size: 14px; -fx-text-fill: " + mColor + "; -fx-padding: 0 4 0 0;");
 
-        Tab responseTab = new Tab("Response");
-        responseTab.setClosable(false);
-        TextArea response = new TextArea("HTTP Status: " + record.getResponseCode() + " " + (record.isSuccess() ? "(PASS)" : "(FAIL)")
-                + "\nRes Time Status: " + record.getResTimeStatus() + " (Latency: " + record.getResponseTimeMs() + " ms)"
-                + "\nBandwidth: " + formatBytes(record.getBytes()) + " | Download Speed: " + record.getFormattedDownloadSpeed()
-                + "\nMessage: " + record.getMessage()
-                + "\n\nHeaders:\n" + emptyAsNone(record.getResponseHeaders())
-                + "\n\nBody:\n" + emptyAsNone(record.getResponseBody()));
-        response.setEditable(false);
-        response.setWrapText(false);
-        responseTab.setContent(response);
+        TextField urlField = new TextField(record.getUrl());
+        urlField.setEditable(false);
+        urlField.getStyleClass().add("echoapi-url-field");
+        HBox.setHgrow(urlField, Priority.ALWAYS);
 
-        tabs.getTabs().addAll(requestTab, responseTab);
-        tabs.setPrefSize(900, 560);
-        dialog.getDialogPane().setContent(tabs);
+        Button btnCopyUrl = new Button("📋 Copy URL");
+        btnCopyUrl.getStyleClass().add("btn-copy-url");
+        btnCopyUrl.setOnAction(e -> copyToClipboard(record.getUrl(), btnCopyUrl, "📋 Copy URL", "✓ Copied!"));
+
+        Button btnCopyCurl = new Button("⚡ Copy cURL");
+        btnCopyCurl.getStyleClass().add("btn-copy-curl");
+        btnCopyCurl.setOnAction(e -> copyToClipboard(buildCurlCommand(record), btnCopyCurl, "⚡ Copy cURL", "✓ Copied!"));
+
+        HBox urlRow = new HBox(8, methodLbl, urlField, btnCopyUrl, btnCopyCurl);
+        urlRow.setAlignment(Pos.CENTER_LEFT);
+        urlRow.getStyleClass().add("echoapi-url-bar");
+
+        // Status badge + Response stats bar (e.g. 201 • 75ms • 563B • 🌐 • 🟢)
+        String resCode = record.getResponseCode() != null && !record.getResponseCode().isBlank() ? record.getResponseCode() : "0";
+        Label statusBadge = new Label(resCode);
+        boolean isSuccessStatus = record.isSuccess() || resCode.startsWith("2");
+        statusBadge.getStyleClass().addAll("echoapi-status-badge", isSuccessStatus ? "echoapi-status-success" : "echoapi-status-error");
+
+        Label dot1 = new Label("•");
+        dot1.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 12px;");
+        Label timeLbl = new Label(record.getResponseTimeMs() + "ms");
+        timeLbl.getStyleClass().add("echoapi-meta-item");
+
+        Label dot2 = new Label("•");
+        dot2.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 12px;");
+        Label sizeLbl = new Label(formatBytes(record.getBytes()));
+        sizeLbl.getStyleClass().add("echoapi-meta-item");
+
+        Label dot3 = new Label("•");
+        dot3.setStyle("-fx-text-fill: #94a3b8; -fx-font-size: 12px;");
+        Label globeIcon = new Label("🌐");
+        globeIcon.setStyle("-fx-font-size: 12px; -fx-text-fill: #0ea5e9;");
+
+        Label pipe = new Label("|");
+        pipe.setStyle("-fx-text-fill: #cbd5e1; -fx-font-size: 12px;");
+        Label downIcon = new Label(record.isSuccess() ? "🟢" : "🔴");
+        downIcon.setStyle("-fx-font-size: 11px;");
+
+        HBox metaRow = new HBox(8, statusBadge, dot1, timeLbl, dot2, sizeLbl, dot3, globeIcon, pipe, downIcon);
+        metaRow.setAlignment(Pos.CENTER_LEFT);
+        metaRow.getStyleClass().add("echoapi-meta-bar");
+
+        // --- REQUEST SECTION ---
+        Label reqArrow = new Label("⌵");
+        reqArrow.getStyleClass().add("echoapi-section-arrow");
+        Label reqTitle = new Label("Request");
+        reqTitle.getStyleClass().add("echoapi-section-title");
+        HBox reqHeader = new HBox(6, reqTitle, reqArrow);
+        reqHeader.getStyleClass().add("echoapi-section-header");
+
+        List<KeyValuePair> reqHeadersList = parseHeadersToList(record.getRequestHeaders());
+        int reqHeadersCount = reqHeadersList.size();
+
+        Button btnReqHeaders = new Button("Headers" + (reqHeadersCount > 0 ? " (" + reqHeadersCount + ")" : " (0)"));
+        Button btnReqBody = new Button("Body");
+        btnReqHeaders.getStyleClass().addAll("echoapi-tab-btn", "echoapi-tab-btn-active");
+        btnReqBody.getStyleClass().add("echoapi-tab-btn");
+
+        HBox reqTabBar = new HBox(12, btnReqHeaders, btnReqBody);
+        reqTabBar.getStyleClass().add("echoapi-tabs");
+
+        StackPane reqContentArea = new StackPane();
+        reqContentArea.setPrefHeight(180);
+
+        TableView<KeyValuePair> reqHeadersTable = createKeyValueTable(reqHeadersList);
+        Node reqBodyNode = createBodyViewer(record.getRequestBody(), false);
+        reqContentArea.getChildren().setAll(reqHeadersTable);
+
+        btnReqHeaders.setOnAction(e -> {
+            btnReqHeaders.getStyleClass().add("echoapi-tab-btn-active");
+            btnReqBody.getStyleClass().remove("echoapi-tab-btn-active");
+            reqContentArea.getChildren().setAll(reqHeadersTable);
+        });
+        btnReqBody.setOnAction(e -> {
+            btnReqBody.getStyleClass().add("echoapi-tab-btn-active");
+            btnReqHeaders.getStyleClass().remove("echoapi-tab-btn-active");
+            reqContentArea.getChildren().setAll(reqBodyNode);
+        });
+
+        VBox reqContainer = new VBox(4, reqTabBar, reqContentArea);
+        VBox.setVgrow(reqContentArea, Priority.ALWAYS);
+
+        reqHeader.setOnMouseClicked(e -> {
+            boolean visible = !reqContainer.isVisible();
+            reqContainer.setVisible(visible);
+            reqContainer.setManaged(visible);
+            reqArrow.setText(visible ? "⌵" : "›");
+        });
+
+        // --- RESPONSE SECTION ---
+        Label resArrow = new Label("⌵");
+        resArrow.getStyleClass().add("echoapi-section-arrow");
+        Label resTitle = new Label("Response");
+        resTitle.getStyleClass().add("echoapi-section-title");
+        HBox resHeader = new HBox(6, resTitle, resArrow);
+        resHeader.getStyleClass().add("echoapi-section-header");
+
+        List<KeyValuePair> resHeadersList = parseHeadersToList(record.getResponseHeaders());
+        int resHeadersCount = resHeadersList.size();
+
+        Button btnResBody = new Button("Body");
+        Button btnResHeaders = new Button("Headers" + (resHeadersCount > 0 ? " (" + resHeadersCount + ")" : " (0)"));
+        Button btnResCookies = new Button("Cookies");
+        Button btnResConsole = new Button("Console");
+
+        btnResBody.getStyleClass().addAll("echoapi-tab-btn", "echoapi-tab-btn-active");
+        btnResHeaders.getStyleClass().add("echoapi-tab-btn");
+        btnResCookies.getStyleClass().add("echoapi-tab-btn");
+        btnResConsole.getStyleClass().add("echoapi-tab-btn");
+
+        HBox resTabBar = new HBox(12, btnResBody, btnResHeaders, btnResCookies, btnResConsole);
+        resTabBar.getStyleClass().add("echoapi-tabs");
+
+        StackPane resContentArea = new StackPane();
+        resContentArea.setPrefHeight(280);
+
+        Node resBodyNode = createBodyViewer(record.getResponseBody(), true);
+        TableView<KeyValuePair> resHeadersTable = createKeyValueTable(resHeadersList);
+        TableView<KeyValuePair> resCookiesTable = createKeyValueTable(extractCookiesFromHeaders(resHeadersList));
+        TextArea resConsoleText = createDetailTextArea("Console Log:\nStatus: " + record.getResponseCode() + " " + emptyAsNone(record.getMessage())
+                + "\nDuration: " + record.getResponseTimeMs() + "ms\nBytes: " + record.getBytes()
+                + "\nThread: " + emptyAsNone(record.getThreadName())
+                + "\nStatus check: " + record.getResTimeStatus());
+
+        resContentArea.getChildren().setAll(resBodyNode);
+
+        List<Button> resButtons = List.of(btnResBody, btnResHeaders, btnResCookies, btnResConsole);
+        Consumer<Button> selectResTab = activeBtn -> {
+            for (Button b : resButtons) {
+                b.getStyleClass().remove("echoapi-tab-btn-active");
+            }
+            activeBtn.getStyleClass().add("echoapi-tab-btn-active");
+        };
+
+        btnResBody.setOnAction(e -> {
+            selectResTab.accept(btnResBody);
+            resContentArea.getChildren().setAll(resBodyNode);
+        });
+        btnResHeaders.setOnAction(e -> {
+            selectResTab.accept(btnResHeaders);
+            resContentArea.getChildren().setAll(resHeadersTable);
+        });
+        btnResCookies.setOnAction(e -> {
+            selectResTab.accept(btnResCookies);
+            resContentArea.getChildren().setAll(resCookiesTable);
+        });
+        btnResConsole.setOnAction(e -> {
+            selectResTab.accept(btnResConsole);
+            resContentArea.getChildren().setAll(resConsoleText);
+        });
+
+        VBox resContainer = new VBox(4, resTabBar, resContentArea);
+        VBox.setVgrow(resContentArea, Priority.ALWAYS);
+
+        resHeader.setOnMouseClicked(e -> {
+            boolean visible = !resContainer.isVisible();
+            resContainer.setVisible(visible);
+            resContainer.setManaged(visible);
+            resArrow.setText(visible ? "⌵" : "›");
+        });
+
+        Separator sep1 = new Separator(Orientation.HORIZONTAL);
+        sep1.setStyle("-fx-opacity: 0.5; -fx-padding: 4 0;");
+        Separator sep2 = new Separator(Orientation.HORIZONTAL);
+        sep2.setStyle("-fx-opacity: 0.5; -fx-padding: 4 0;");
+
+        VBox mainLayout = new VBox(6, urlRow, metaRow, sep1, reqHeader, reqContainer, sep2, resHeader, resContainer);
+        mainLayout.setPadding(new Insets(16, 20, 16, 20));
+        mainLayout.setStyle("-fx-background-color: #ffffff;");
+        VBox.setVgrow(resContainer, Priority.ALWAYS);
+
+        ScrollPane scroll = new ScrollPane(mainLayout);
+        scroll.setFitToWidth(true);
+        scroll.setStyle("-fx-background: #ffffff; -fx-background-color: #ffffff;");
+        scroll.setPrefSize(960, 720);
+
+        dialog.getDialogPane().setContent(scroll);
         dialog.getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
         dialog.showAndWait();
+    }
+
+    private TableView<KeyValuePair> createKeyValueTable(List<KeyValuePair> items) {
+        TableView<KeyValuePair> table = new TableView<>(FXCollections.observableArrayList(items));
+        table.getStyleClass().add("echoapi-table");
+        table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY);
+
+        TableColumn<KeyValuePair, String> colKey = new TableColumn<>("Name");
+        colKey.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getKey()));
+        colKey.setMaxWidth(1f * Integer.MAX_VALUE * 35);
+
+        TableColumn<KeyValuePair, String> colVal = new TableColumn<>("Value");
+        colVal.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getValue()));
+        colVal.setMaxWidth(1f * Integer.MAX_VALUE * 65);
+
+        table.getColumns().addAll(colKey, colVal);
+        table.setPlaceholder(new Label("No items"));
+
+        // Right-click copy context menu
+        ContextMenu menu = new ContextMenu();
+        MenuItem copyRow = new MenuItem("Copy Row");
+        copyRow.setOnAction(e -> {
+            KeyValuePair sel = table.getSelectionModel().getSelectedItem();
+            if (sel != null) copyToClipboard(sel.getKey() + ": " + sel.getValue(), null, null, null);
+        });
+        MenuItem copyVal = new MenuItem("Copy Value");
+        copyVal.setOnAction(e -> {
+            KeyValuePair sel = table.getSelectionModel().getSelectedItem();
+            if (sel != null) copyToClipboard(sel.getValue(), null, null, null);
+        });
+        menu.getItems().addAll(copyRow, copyVal);
+        table.setContextMenu(menu);
+
+        return table;
+    }
+
+    private Node createBodyViewer(String body, boolean defaultTree) {
+        if (body == null || body.isBlank()) {
+            Label empty = new Label("(empty)");
+            empty.setStyle("-fx-text-fill: #94a3b8; -fx-font-style: italic; -fx-padding: 12;");
+            return empty;
+        }
+
+        // Check if JSON
+        com.fasterxml.jackson.databind.JsonNode rootNode = null;
+        try {
+            rootNode = DETAIL_JSON_MAPPER.readTree(body);
+        } catch (Exception ignored) {}
+
+        if (rootNode != null) {
+            TreeView<String> treeView = buildJsonTreeView(rootNode);
+            treeView.getStyleClass().add("echoapi-tree");
+            treeView.setShowRoot(true);
+
+            TextArea rawArea = createDetailTextArea(formatResponseBody(body));
+
+            ToggleButton treeBtn = new ToggleButton("Tree");
+            ToggleButton rawBtn = new ToggleButton("Raw");
+            ToggleGroup group = new ToggleGroup();
+            treeBtn.setToggleGroup(group);
+            rawBtn.setToggleGroup(group);
+            treeBtn.getStyleClass().add("btn-action-small");
+            rawBtn.getStyleClass().add("btn-action-small");
+
+            Button btnCopyJson = new Button("📋 Copy JSON");
+            btnCopyJson.getStyleClass().add("btn-copy-tree");
+            btnCopyJson.setOnAction(e -> copyToClipboard(formatResponseBody(body), btnCopyJson, "📋 Copy JSON", "✓ Copied!"));
+
+            StackPane contentHolder = new StackPane();
+            VBox.setVgrow(contentHolder, Priority.ALWAYS);
+
+            if (defaultTree) {
+                treeBtn.setSelected(true);
+                contentHolder.getChildren().setAll(treeView);
+            } else {
+                rawBtn.setSelected(true);
+                contentHolder.getChildren().setAll(rawArea);
+            }
+
+            treeBtn.setOnAction(e -> contentHolder.getChildren().setAll(treeView));
+            rawBtn.setOnAction(e -> contentHolder.getChildren().setAll(rawArea));
+
+            HBox toolbar = new HBox(8, btnCopyJson, treeBtn, rawBtn);
+            toolbar.setAlignment(Pos.CENTER_RIGHT);
+            toolbar.setPadding(new Insets(0, 0, 4, 0));
+
+            VBox box = new VBox(4, toolbar, contentHolder);
+            VBox.setVgrow(box, Priority.ALWAYS);
+            return box;
+        } else {
+            return createDetailTextArea(body);
+        }
+    }
+
+    private TreeView<String> buildJsonTreeView(com.fasterxml.jackson.databind.JsonNode node) {
+        TreeItem<String> rootItem = new TreeItem<>(getJsonNodeLabel(null, node));
+        rootItem.setExpanded(true);
+        populateJsonTree(rootItem, node);
+
+        TreeView<String> treeView = new TreeView<>(rootItem);
+        treeView.setCellFactory(tv -> {
+            TreeCell<String> cell = new TreeCell<>() {
+                @Override
+                protected void updateItem(String item, boolean empty) {
+                    super.updateItem(item, empty);
+                    if (empty || item == null) {
+                        setText(null);
+                        setGraphic(null);
+                    } else {
+                        setText(null);
+                        setGraphic(renderJsonTreeCell(item));
+                    }
+                }
+            };
+
+            ContextMenu contextMenu = new ContextMenu();
+            MenuItem copyLineItem = new MenuItem("Copy Item");
+            copyLineItem.setOnAction(e -> {
+                String item = cell.getItem();
+                if (item != null) copyToClipboard(item, null, null, null);
+            });
+            MenuItem copyValItem = new MenuItem("Copy Value Only");
+            copyValItem.setOnAction(e -> {
+                String item = cell.getItem();
+                if (item != null) {
+                    int cIdx = item.indexOf(" : ");
+                    String val = (cIdx != -1) ? item.substring(cIdx + 3) : item;
+                    if (val.startsWith("\"") && val.endsWith("\"") && val.length() >= 2) {
+                        val = val.substring(1, val.length() - 1);
+                    }
+                    copyToClipboard(val, null, null, null);
+                }
+            });
+            contextMenu.getItems().addAll(copyLineItem, copyValItem);
+            cell.setContextMenu(contextMenu);
+
+            return cell;
+        });
+
+        // Copy on Ctrl+C
+        treeView.setOnKeyPressed(event -> {
+            if (event.isShortcutDown() && event.getCode() == javafx.scene.input.KeyCode.C) {
+                TreeItem<String> selected = treeView.getSelectionModel().getSelectedItem();
+                if (selected != null && selected.getValue() != null) {
+                    copyToClipboard(selected.getValue(), null, null, null);
+                }
+            }
+        });
+
+        return treeView;
+    }
+
+    private void populateJsonTree(TreeItem<String> parent, com.fasterxml.jackson.databind.JsonNode node) {
+        if (node.isObject()) {
+            node.fields().forEachRemaining(entry -> {
+                com.fasterxml.jackson.databind.JsonNode val = entry.getValue();
+                String label = getJsonNodeLabel(entry.getKey(), val);
+                TreeItem<String> child = new TreeItem<>(label);
+                if (val.isContainerNode()) {
+                    child.setExpanded(true);
+                    populateJsonTree(child, val);
+                }
+                parent.getChildren().add(child);
+            });
+        } else if (node.isArray()) {
+            for (int i = 0; i < node.size(); i++) {
+                com.fasterxml.jackson.databind.JsonNode val = node.get(i);
+                String label = getJsonNodeLabel(String.valueOf(i), val);
+                TreeItem<String> child = new TreeItem<>(label);
+                if (val.isContainerNode()) {
+                    child.setExpanded(true);
+                    populateJsonTree(child, val);
+                }
+                parent.getChildren().add(child);
+            }
+        }
+    }
+
+    private String getJsonNodeLabel(String key, com.fasterxml.jackson.databind.JsonNode node) {
+        String prefix = key != null ? "\"" + key + "\" : " : "";
+        if (node.isObject()) {
+            int count = node.size();
+            return prefix + "{ " + count + (count == 1 ? " item" : " items");
+        } else if (node.isArray()) {
+            int count = node.size();
+            return prefix + "[ " + count + (count == 1 ? " item" : " items");
+        } else if (node.isTextual()) {
+            return prefix + "\"" + node.asText() + "\"";
+        } else if (node.isNumber()) {
+            return prefix + node.asText();
+        } else if (node.isBoolean()) {
+            return prefix + node.asText();
+        } else if (node.isNull()) {
+            return prefix + "null";
+        }
+        return prefix + node.asText();
+    }
+
+    private Node renderJsonTreeCell(String item) {
+        HBox row = new HBox(4);
+        row.setAlignment(Pos.CENTER_LEFT);
+
+        int colonIdx = item.indexOf(" : ");
+        if (colonIdx != -1) {
+            String keyPart = item.substring(0, colonIdx);
+            String valPart = item.substring(colonIdx + 3);
+
+            Label keyLbl = new Label(keyPart);
+            keyLbl.setStyle("-fx-text-fill: #1e293b; -fx-font-weight: 600;");
+
+            Label colonLbl = new Label(":");
+            colonLbl.setStyle("-fx-text-fill: #475569; -fx-font-weight: bold;");
+
+            Label valLbl = new Label(valPart);
+            if (valPart.startsWith("{") || valPart.startsWith("[")) {
+                valLbl.setStyle("-fx-text-fill: #64748b; -fx-font-weight: bold;");
+            } else if (valPart.startsWith("\"")) {
+                valLbl.setStyle("-fx-text-fill: #6d28d9; -fx-font-weight: 500;"); // Deep purple for strings
+            } else if (valPart.matches("^-?\\d+(\\.\\d+)?$")) {
+                valLbl.setStyle("-fx-text-fill: #1d4ed8; -fx-font-weight: 600;"); // Deep blue for numbers
+            } else if ("true".equals(valPart) || "false".equals(valPart)) {
+                valLbl.setStyle("-fx-text-fill: #047857; -fx-font-weight: 600;"); // Deep green for boolean
+            } else {
+                valLbl.setStyle("-fx-text-fill: #b45309; -fx-font-weight: 600;");
+            }
+
+            row.getChildren().addAll(keyLbl, colonLbl, valLbl);
+        } else {
+            Label label = new Label(item);
+            if (item.contains("items") || item.contains("item")) {
+                label.setStyle("-fx-text-fill: #475569; -fx-font-weight: bold;");
+            } else {
+                label.setStyle("-fx-text-fill: #0f172a; -fx-font-weight: 600;");
+            }
+            row.getChildren().add(label);
+        }
+        return row;
+    }
+
+    private void copyToClipboard(String text, Button triggerBtn, String originalBtnText, String successBtnText) {
+        if (text == null) return;
+        ClipboardContent content = new ClipboardContent();
+        content.putString(text);
+        javafx.scene.input.Clipboard.getSystemClipboard().setContent(content);
+
+        if (triggerBtn != null && originalBtnText != null && successBtnText != null) {
+            triggerBtn.setText(successBtnText);
+            new Thread(() -> {
+                try {
+                    Thread.sleep(1500);
+                } catch (InterruptedException ignored) {}
+                Platform.runLater(() -> triggerBtn.setText(originalBtnText));
+            }).start();
+        }
+    }
+
+    private String buildCurlCommand(SampleResultRecord record) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("curl -X ").append(record.getMethod() != null ? record.getMethod().toUpperCase() : "GET");
+        sb.append(" \"").append(record.getUrl() != null ? record.getUrl() : "").append("\"");
+
+        // Request Headers
+        List<KeyValuePair> headers = parseHeadersToList(record.getRequestHeaders());
+        for (KeyValuePair h : headers) {
+            if ("Host".equalsIgnoreCase(h.getKey()) || "Content-Length".equalsIgnoreCase(h.getKey())) {
+                continue;
+            }
+            sb.append(" \\\n  -H \"").append(h.getKey()).append(": ")
+              .append(h.getValue().replace("\"", "\\\"")).append("\"");
+        }
+
+        // Request Body
+        String body = record.getRequestBody();
+        if (body != null && !body.isBlank() && !"GET".equalsIgnoreCase(record.getMethod()) && !"HEAD".equalsIgnoreCase(record.getMethod())) {
+            sb.append(" \\\n  --data-raw '").append(body.replace("'", "'\"'\"'")).append("'");
+        }
+
+        return sb.toString();
+    }
+
+    private List<KeyValuePair> parseHeadersToList(String headersRaw) {
+        List<KeyValuePair> list = new ArrayList<>();
+        if (headersRaw == null || headersRaw.isBlank()) return list;
+        String[] lines = headersRaw.split("\\r?\\n");
+        for (String line : lines) {
+            line = line.trim();
+            if (line.isEmpty() || line.startsWith("GET ") || line.startsWith("POST ")
+                    || line.startsWith("PUT ") || line.startsWith("DELETE ") || line.startsWith("HTTP/")) {
+                continue;
+            }
+            int idx = line.indexOf(':');
+            if (idx != -1) {
+                String k = line.substring(0, idx).trim();
+                String v = line.substring(idx + 1).trim();
+                list.add(new KeyValuePair(true, k, v));
+            }
+        }
+        return list;
+    }
+
+    private List<KeyValuePair> extractCookiesFromHeaders(List<KeyValuePair> headers) {
+        List<KeyValuePair> cookies = new ArrayList<>();
+        for (KeyValuePair h : headers) {
+            if ("Set-Cookie".equalsIgnoreCase(h.getKey()) || "Cookie".equalsIgnoreCase(h.getKey())) {
+                String val = h.getValue();
+                String[] parts = val.split(";");
+                if (parts.length > 0) {
+                    int eq = parts[0].indexOf('=');
+                    if (eq != -1) {
+                        cookies.add(new KeyValuePair(true, parts[0].substring(0, eq).trim(), parts[0].substring(eq + 1).trim()));
+                    } else {
+                        cookies.add(new KeyValuePair(true, parts[0].trim(), ""));
+                    }
+                }
+            }
+        }
+        return cookies;
+    }
+
+    private TextArea createDetailTextArea(String text) {
+        TextArea area = new TextArea(text);
+        area.setEditable(false);
+        area.setWrapText(false);
+        area.getStyleClass().add("echoapi-text-area");
+        area.setStyle("-fx-font-family: Consolas, 'Fira Code', monospace; -fx-font-size: 12px; -fx-text-fill: #0f172a; -fx-control-inner-background: #ffffff; -fx-background-color: #ffffff;");
+        return area;
+    }
+
+    private String formatResponseBody(String body) {
+        if (body == null || body.isBlank()) return "(no response body)";
+        try {
+            return DETAIL_JSON_MAPPER.writerWithDefaultPrettyPrinter()
+                    .writeValueAsString(DETAIL_JSON_MAPPER.readTree(body));
+        } catch (Exception ignored) {
+            return body;
+        }
     }
 
     private String emptyAsNone(String value) {
@@ -3820,9 +4909,9 @@ public class MainViewController {
         btnOpenHtmlReport.setTooltip(new Tooltip("Open JMeter HTML dashboard in default web browser"));
         btnOpenHtmlReport.setOnAction(e -> handleOpenHtmlReportInBrowser());
 
-        Button btnRefresh = new Button("🔄 Refresh Live");
+        Button btnRefresh = new Button("🔄 Refresh Saved Report");
         btnRefresh.getStyleClass().add("btn-action-small");
-        btnRefresh.setTooltip(new Tooltip("Refresh summary from current live test execution"));
+        btnRefresh.setTooltip(new Tooltip("Reload the selected test report from its saved file"));
         btnRefresh.setOnAction(e -> refreshSummaryReport());
 
         MenuButton btnExport = new MenuButton("📤 Export Report");
@@ -4796,6 +5885,8 @@ public class MainViewController {
         if (selectedDir != null) {
             JMeterReportData loaded = JMeterReportParser.parseReportDirectoryOrFile(selectedDir);
             if (loaded != null && (!loaded.getRows().isEmpty() || loaded.getTotalRow() != null)) {
+                clearReportDisplay();
+                selectedSavedRun = null;
                 displayReportData(loaded);
                 showAlert(Alert.AlertType.INFORMATION, "Report Loaded",
                         "Successfully loaded JMeter Report:\n" + selectedDir.getAbsolutePath());
@@ -5095,48 +6186,56 @@ public class MainViewController {
     }
 
     private void setupMetricsListeners() {
+        // Bound the preview backlog and coalesce UI updates; every sample still contributes to statistics.
         metricsCollector.addRecordListener(record -> {
-            Platform.runLater(() -> {
-                allTestRecords.add(record);
-                if (allTestRecords.size() > 50000) {
-                    allTestRecords.remove(0);
-                }
-                liveRecordsList.add(record);
-                if (liveRecordsList.size() > 5000) {
-                    liveRecordsList.remove(0);
-                }
-                if (!filteredLiveRecords.isEmpty()) {
-                    tblLiveLogs.scrollTo(filteredLiveRecords.size() - 1);
-                }
-            });
+            TestRunStorage.RecordLog log = activeRecordLog;
+            if (log != null) log.append(record);
+            if (!pendingLiveRecords.offer(record)) {
+                pendingLiveRecords.poll();
+                pendingLiveRecords.offer(record);
+            }
         });
-
-        metricsCollector.addSnapshotListener(snap -> {
-            Platform.runLater(() -> {
-                // Update Progress Metric Tags
-                if (tagActiveVU != null) tagActiveVU.setText("👥 " + snap.activeThreads + " VU");
-                if (tagTotalRequests != null) tagTotalRequests.setText(String.format("📨 %,d reqs", snap.totalRequests));
-                if (tagTotalBandwidth != null) tagTotalBandwidth.setText("🌐 " + formatBytes(snap.totalBytes));
-                if (tagAvgBandwidth != null) tagAvgBandwidth.setText("📦 " + formatBytes(Math.round(snap.averageBytes)) + "/req");
-
-                // Add data to Performance Graph (every second, prevents broken lines)
-                long elapsed = snap.elapsedSeconds;
-                if (elapsed != lastRecordedSecond) {
-                    lastRecordedSecond = elapsed;
-                    updatePerformanceGraph(snap);
-                    refreshLiveSummary();
-                    refreshSummaryReport();
+        metricsCollector.addSnapshotListener(pendingSnapshot::set);
+        metricsUiTimer = new AnimationTimer() {
+            private long lastUpdate;
+            @Override public void handle(long now) {
+                if (now - lastUpdate < 100_000_000L || finishingRun) return;
+                lastUpdate = now;
+                SampleResultRecord record;
+                boolean changed = false;
+                for (int i = 0; i < 200 && (record = pendingLiveRecords.poll()) != null; i++) {
+                    allTestRecords.add(record);
+                    if (allTestRecords.size() > 500) allTestRecords.remove(0);
+                    liveRecordsList.add(record);
+                    if (liveRecordsList.size() > 500) liveRecordsList.remove(0);
+                    changed = true;
                 }
+                if (changed) rebuildLiveLogTree();
+                LiveMetricsSnapshot snap = pendingSnapshot.getAndSet(null);
+                if (snap != null) updateMetricsUi(snap);
+            }
+        };
+    }
 
-                // Update progress bar
-                updateTestProgressBar(snap);
-            });
-        });
+    private void updateMetricsUi(LiveMetricsSnapshot snap) {
+        if (tagActiveVU != null) tagActiveVU.setText("\uD83D\uDC65 " + snap.activeThreads + " VU");
+        if (tagTotalRequests != null) tagTotalRequests.setText(String.format("\uD83D\uDCE8 %,d reqs", snap.totalRequests));
+        if (tagTotalBandwidth != null) tagTotalBandwidth.setText("\uD83C\uDF10 " + formatBytes(snap.totalBytes));
+        if (tagAvgBandwidth != null) tagAvgBandwidth.setText("\uD83D\uDCE6 " + formatBytes(Math.round(snap.averageBytes)) + "/req");
+
+        long elapsed = snap.elapsedSeconds;
+        if (elapsed != lastRecordedSecond) {
+            lastRecordedSecond = elapsed;
+            updatePerformanceGraph(snap);
+            refreshLiveSummary();
+        }
+        updateTestProgressBar(snap);
+        updateOverviewCardsLive(snap);
     }
 
     private void updateTestProgressBar(LiveMetricsSnapshot snap) {
-        if (progressBar == null || currentProject == null) return;
-        VUserConfig vuser = currentProject.getVuserConfig();
+        if (progressBar == null) return;
+        VUserConfig vuser = currentRunVUserConfig != null ? currentRunVUserConfig : (currentProject != null ? currentProject.getVuserConfig() : null);
         if (vuser == null) return;
 
         double progress = 0.0;
@@ -5149,11 +6248,13 @@ public class MainViewController {
             long remaining = Math.max(0, totalDuration - elapsed);
             progress = Math.min(1.0, (double) elapsed / totalDuration);
             percentText = String.format("%.1f%%", progress * 100.0);
-            detailText = String.format("Running (กำลังทดสอบ): %ds / %ds • เหลืออีก ~%ds (Total: %,d requests)",
+            detailText = String.format("Running: %ds / %ds • ~%ds remaining (%,d reqs)",
                     elapsed, totalDuration, remaining, snap.totalRequests);
+        } else if (currentRunningTestCase != null && hasConditionalRequests(currentRunningTestCase)) {
+            progress = -1;
+            detailText = String.format("Running: %,d reqs (Elapsed: %ds) • Conditional steps", snap.totalRequests, snap.elapsedSeconds);
         } else {
-            // Iterations / Loop based
-            int totalSteps = countEnabledSteps(currentProject);
+            int totalSteps = currentRunningTestCase != null ? countEnabledStepsForCase(currentRunningTestCase) : countEnabledSteps(currentProject);
             int threads = Math.max(1, vuser.getThreadCount());
             int loops = Math.max(1, vuser.getLoopCount());
             long totalExpected = (long) totalSteps * threads * loops;
@@ -5161,19 +6262,28 @@ public class MainViewController {
             if (totalExpected > 0) {
                 progress = Math.min(1.0, (double) snap.totalRequests / totalExpected);
                 percentText = String.format("%.1f%%", progress * 100.0);
-                detailText = String.format("Running (กำลังทดสอบ): %,d / %,d requests • Loop: %d (Elapsed: %ds)",
+                detailText = String.format("Running: %,d / %,d reqs • Loop: %d (Elapsed: %ds)",
                         snap.totalRequests, totalExpected, loops, snap.elapsedSeconds);
             } else {
-                progress = -1; // indeterminate
+                progress = -1;
                 percentText = "";
-                detailText = String.format("Running (กำลังทดสอบ): %,d requests (Elapsed: %ds)",
-                        snap.totalRequests, snap.elapsedSeconds);
+                detailText = String.format("Running: %,d reqs (Elapsed: %ds)", snap.totalRequests, snap.elapsedSeconds);
             }
         }
 
         progressBar.setProgress(progress);
-        lblProgressPercent.setText(percentText);
-        lblProgressDetail.setText(detailText);
+        if (lblProgressPercent != null) lblProgressPercent.setText(percentText);
+        if (lblProgressDetail != null) lblProgressDetail.setText(detailText);
+    }
+
+    private static int countEnabledStepsForCase(TestCase tc) {
+        return (int) TestStep.walk(tc.getSteps(), true).filter(s -> s.getCondition() == null).count();
+    }
+
+    private static boolean hasConditionalRequests(TestCase tc) {
+        return tc.getSteps().stream().filter(TestStep::isEnabled)
+                .map(TestStep::getCondition).filter(Objects::nonNull)
+                .anyMatch(condition -> TestStep.walk(condition.getSteps(), true).anyMatch(s -> s.getCondition() == null));
     }
 
     private int countEnabledSteps(Project project) {
@@ -5183,30 +6293,138 @@ public class MainViewController {
             if (!m.isEnabled()) continue;
             for (TestCase c : m.getTestCases()) {
                 if (!c.isEnabled()) continue;
-                for (TestStep s : c.getSteps()) {
-                    if (s.isEnabled()) count++;
-                }
+                count += countEnabledStepsForCase(c);
             }
         }
         return Math.max(1, count);
     }
 
-    private void startLoadTest() {
-        if (jmeterManager.isRunning()) {
+    private void startCaseRun(TestCase tc) {
+        if (tc == null || jmeterManager.isRunning()) return;
+        if (activeRun != null && activeRun.report != null) {
+            showAlert(Alert.AlertType.WARNING, "Unsaved Test", "A previous run failed to save cleanly.");
+            return;
+        }
+        if (countEnabledStepsForCase(tc) == 0) {
+            showAlert(Alert.AlertType.WARNING, "No Enabled Steps", "Enable at least one API step in '" + tc.getName() + "' before running.");
             return;
         }
 
-        // Commit the currently edited table cells before creating the JMeter plan.
         syncCurrentStepTablesToModel();
-        syncVUserFromForm();
+        CaseRunConfig rc = tc.getRunConfig();
+        boolean isPerf = CaseRunConfig.TAB_PERFORMANCE.equalsIgnoreCase(rc.getActiveRunTab());
 
-        // Switch to Live Monitor tab
-        centerTabPane.getSelectionModel().select(2);
+        String envName = rc.getEnvironmentName();
+        if (envName == null || envName.isBlank()) envName = currentProject.getActiveEnvironment();
+        EnvironmentProfile envProfile = findEnvironment(envName);
+        if (envProfile != null) envName = envProfile.getName();
 
-        // Reset monitor data
+        VUserConfig vuser = new VUserConfig();
+        String testDataName = "No Test Data";
+        String profileLabel = isPerf ? rc.getLoadProfile() : "Functional";
+
+        if (isPerf) {
+            vuser.setThreadCount(rc.getVirtualUsers());
+            vuser.setRampUpSeconds(rc.resolveEffectiveRampUpSeconds());
+            boolean isFixedLoops = CaseRunConfig.PROFILE_LOOPS.equalsIgnoreCase(rc.getLoadProfile());
+            vuser.setDurationBased(!isFixedLoops);
+            if (isFixedLoops) {
+                vuser.setLoopCount(rc.getPerformanceLoops());
+            } else {
+                vuser.setDurationSeconds(rc.getDurationMinutes() * 60);
+            }
+            vuser.setContinueOnError(true);
+            vuser.setIntervalMs(0);
+        } else {
+            vuser.setThreadCount(1);
+            vuser.setRampUpSeconds(0);
+            vuser.setDurationBased(false);
+            vuser.setLoopCount(rc.getFunctionalLoops());
+            vuser.setIntervalMs(rc.getIntervalMs());
+            vuser.setContinueOnError(rc.isContinueOnError());
+        }
+
+        String tdId = rc.getTestDataId();
+        if (tdId != null && !tdId.isBlank()) {
+            CaseTestDataSet td = tc.findTestDataById(tdId);
+            if (td != null) {
+                testDataName = td.getName();
+                try {
+                    File csv = td.writeRuntimeCsvFile(envName);
+                    if (csv != null && csv.exists()) {
+                        vuser.setUseCsvData(true);
+                        vuser.setCsvFilePath(csv.getAbsolutePath());
+                        vuser.setCsvVariableNames(String.join(",", td.getColumns()));
+                        vuser.setCsvDelimiter(",");
+                        vuser.setRecycleOnEOF(rc.isRecycleOnEof());
+                        vuser.setStopThreadOnEOF(!rc.isRecycleOnEof());
+                    }
+                } catch (Exception ex) {
+                    showAlert(Alert.AlertType.WARNING, "Test Data Warning", "Could not materialize Test Data CSV: " + ex.getMessage());
+                }
+            }
+        }
+
+        TestModule parentMod = findModuleContainingCase(tc);
+        String modName = parentMod != null ? parentMod.getName() : "Default";
+
+        Project runProject = new Project();
+        runProject.setName(currentProject.getName());
+        runProject.setBaseUrl(envProfile != null ? envProfile.getBaseUrl() : currentProject.getBaseUrl());
+        runProject.setActiveEnvironment(envName);
+        runProject.setEnvironments(currentProject.getEnvironments());
+        runProject.setGlobalHeaders(currentProject.getGlobalHeaders());
+        runProject.setVuserConfig(vuser);
+
+        TestModule scopedMod = new TestModule(modName);
+        scopedMod.setEnabled(true);
+        TestCase scopedCase = new TestCase(tc.getName());
+        scopedCase.setId(tc.getId());
+        scopedCase.setEnabled(true);
+        scopedCase.setSteps(new ArrayList<>(tc.getSteps()));
+        scopedMod.getTestCases().add(scopedCase);
+        runProject.getModules().clear();
+        runProject.getModules().add(scopedMod);
+
+        ensureTestResultsOverlayBuilt();
+        clearReportDisplay();
+        pendingLiveRecords.clear();
+        pendingSnapshot.set(null);
+        finishingRun = false;
+        currentRunningTestCase = tc;
+        currentRunVUserConfig = vuser;
+        runningCaseId = tc.getId();
+        runningCaseName = tc.getName();
+
+        activeRun = new TestRunStorage.Run();
+        activeRun.projectName = currentProject.getName();
+        activeRun.caseId = tc.getId();
+        activeRun.caseName = tc.getName();
+        activeRun.moduleName = modName;
+        activeRun.runMode = isPerf ? "PERFORMANCE" : "FUNCTIONAL";
+        activeRun.environmentName = envName != null ? envName : "Default";
+        activeRun.testDataName = testDataName;
+        activeRun.loadProfile = profileLabel;
+        activeRun.configuration = DETAIL_JSON_MAPPER.convertValue(vuser, VUserConfig.class);
+
+        try {
+            activeRecordLog = TestRunStorage.startRecordLog();
+            activeRun.recordLog = activeRecordLog.name;
+        } catch (Exception e) {
+            activeRun = null;
+            runningCaseId = null;
+            runningCaseName = null;
+            showAlert(Alert.AlertType.ERROR, "Request History Failed", e.getMessage());
+            return;
+        }
+        savedLogPage = 0;
+        monitorLoadGeneration++;
+        final Map<String, Integer> runStepOrder = getProjectStepOrderMap();
+
         allTestRecords.clear();
         clearTimelineSelection();
         liveRecordsList.clear();
+        clearLiveLogTree();
         liveSummaryList.clear();
         jmeterSummaryList.clear();
         jmeterErrorsList.clear();
@@ -5216,80 +6434,164 @@ public class MainViewController {
         if (seriesTps != null) seriesTps.getData().clear();
         if (seriesFailure != null) seriesFailure.getData().clear();
         lastRecordedSecond = -1;
-        currentMaxVU = currentProject != null && currentProject.getVuserConfig() != null 
-                ? Math.max(10, currentProject.getVuserConfig().getThreadCount()) : 10.0;
+        currentMaxVU = Math.max(10, vuser.getThreadCount());
         currentMaxLat = 250.0;
         currentMaxTps = 25.0;
         currentMaxFail = 100.0;
         updateRightAxisLabels();
         testStartTime = System.currentTimeMillis();
+        activeRun.startedAt = testStartTime;
 
-        if (tagActiveVU != null) tagActiveVU.setText("👥 0 VU");
-        if (tagTotalRequests != null) tagTotalRequests.setText("📨 0 Requests");
-        if (tagTotalBandwidth != null) tagTotalBandwidth.setText("🌐 0 B");
-        if (tagAvgBandwidth != null) tagAvgBandwidth.setText("📦 0 B/req");
+        String durLabel = vuser.isDurationBased() ? rc.getDurationMinutes() + " min" : vuser.getLoopCount() + " loops";
+        String banner = (envName != null ? envName : "Default") + "   \u2502   " + vuser.getThreadCount() + "VU   \u2022   " + durLabel + "   \u2022   " + profileLabel + "   \u2502   " + testDataName;
+        CaseWorkspacePane hostPane = openCasePanes.get(tc.getId());
+        openResultsOverlayInPane(hostPane, tc.getName(), banner, true);
+        if (lblResultsOverlayStatus != null) {
+            lblResultsOverlayStatus.setText("RUNNING");
+            lblResultsOverlayStatus.getStyleClass().removeAll("status-pill-idle");
+            if (!lblResultsOverlayStatus.getStyleClass().contains("status-pill-running")) {
+                lblResultsOverlayStatus.getStyleClass().add("status-pill-running");
+            }
+        }
+        updateOverviewCardsLive(new LiveMetricsSnapshot(0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+
+        if (tagActiveVU != null) tagActiveVU.setText("\uD83D\uDC65 0 VU");
+        if (tagTotalRequests != null) tagTotalRequests.setText("\uD83D\uDCE8 0 Requests");
+        if (tagTotalBandwidth != null) tagTotalBandwidth.setText("\uD83C\uDF10 0 B");
+        if (tagAvgBandwidth != null) tagAvgBandwidth.setText("\uD83D\uDCE6 0 B/req");
 
         if (progressBar != null) {
             progressBar.setProgress(0.0);
-            lblProgressPercent.setText("0.0%");
-            lblProgressDetail.setText("Starting test (กำลังเริ่มการทดสอบ)...");
+            if (lblProgressPercent != null) lblProgressPercent.setText("0.0%");
+            if (lblProgressDetail != null) lblProgressDetail.setText("Starting engine for '" + tc.getName() + "'...");
         }
 
-        btnRun.setDisable(true);
-        btnStop.setDisable(false);
-        statusPill.setText("● RUNNING");
-        statusPill.getStyleClass().removeAll("status-pill-idle");
-        statusPill.getStyleClass().add("status-pill-running");
+        if (btnStop != null) {
+            btnStop.setVisible(true);
+            btnStop.setManaged(true);
+            btnStop.setDisable(false);
+        }
+        if (statusPill != null) {
+            statusPill.setText("\u25CF RUNNING: " + tc.getName());
+            statusPill.getStyleClass().removeAll("status-pill-idle");
+            if (!statusPill.getStyleClass().contains("status-pill-running")) {
+                statusPill.getStyleClass().add("status-pill-running");
+            }
+        }
+        refreshAllCaseRunButtonStates();
+        metricsUiTimer.start();
 
-        jmeterManager.runLoadTest(currentProject, metricsCollector, new JMeterEngineManager.ExecutionCallback() {
+        jmeterManager.runLoadTest(runProject, metricsCollector, new JMeterEngineManager.ExecutionCallback() {
             @Override
             public void onTestStarted() {
                 Platform.runLater(() -> {
-                    statusPill.setText("● RUNNING");
+                    if (statusPill != null) statusPill.setText("\u25CF RUNNING: " + tc.getName());
                 });
             }
 
             @Override
             public void onTestFinished(boolean wasCancelled) {
                 Platform.runLater(() -> {
-                    btnRun.setDisable(false);
-                    btnStop.setDisable(true);
-                    statusPill.setText(wasCancelled ? "● CANCELLED" : "● FINISHED");
-                    statusPill.getStyleClass().removeAll("status-pill-running");
-                    statusPill.getStyleClass().add("status-pill-idle");
+                    finishingRun = true;
+                    metricsUiTimer.stop();
+                    if (lblProgressDetail != null) lblProgressDetail.setText("Saving completed report...");
+                });
+                TestRunStorage.Run run = activeRun;
+                run.finishedAt = System.currentTimeMillis();
+                run.status = run.error != null ? "ERROR" : wasCancelled ? "CANCELLED" : "FINISHED";
+                run.report = JMeterReportParser.fromLiveCollector(metricsCollector, runStepOrder);
+                run.report.setReportSource("Saved Test: " + run.description());
+                TestRunStorage.captureMonitor(run, metricsCollector);
+                TestRunStorage.RecordLog log = activeRecordLog;
+                activeRecordLog = null;
+                if (log != null) {
+                    try { log.close(); } catch (Exception e) { log.error = e.toString(); }
+                    run.recordLogError = log.error;
+                }
+                String saveError = null;
+                File savedFile = null;
+                try {
+                    savedFile = TestRunStorage.saveFromGui(run);
+                } catch (Exception e) {
+                    saveError = e.getMessage();
+                }
+                final String archiveError = saveError;
+                final File archivedFile = savedFile;
+                Platform.runLater(() -> {
+                    finishingRun = true;
+                    metricsUiTimer.stop();
+                    pendingSnapshot.set(null);
+                    pendingLiveRecords.clear();
+                    runningCaseId = null;
+                    runningCaseName = null;
+                    currentRunningTestCase = null;
+                    if (btnStop != null) {
+                        btnStop.setDisable(true);
+                        btnStop.setVisible(false);
+                        btnStop.setManaged(false);
+                    }
+                    if (btnOverlayStop != null) {
+                        btnOverlayStop.setVisible(false);
+                        btnOverlayStop.setManaged(false);
+                    }
+                    refreshAllCaseRunButtonStates();
+                    if (statusPill != null) {
+                        statusPill.setText(run.status);
+                        statusPill.getStyleClass().removeAll("status-pill-running");
+                        if (!statusPill.getStyleClass().contains("status-pill-idle")) statusPill.getStyleClass().add("status-pill-idle");
+                    }
+                    if (lblResultsOverlayStatus != null) {
+                        lblResultsOverlayStatus.setText(run.status);
+                        lblResultsOverlayStatus.getStyleClass().removeAll("status-pill-running");
+                        if (!lblResultsOverlayStatus.getStyleClass().contains("status-pill-idle")) lblResultsOverlayStatus.getStyleClass().add("status-pill-idle");
+                    }
+                    if (tagActiveVU != null) tagActiveVU.setText("\uD83D\uDC65 0 VU");
                     if (progressBar != null) {
-                        if (wasCancelled) {
-                            lblProgressDetail.setText("Cancelled by user (หยุดการทดสอบโดยผู้ใช้)");
-                        } else {
+                        if ("FINISHED".equals(run.status)) {
                             progressBar.setProgress(1.0);
-                            lblProgressPercent.setText("100.0%");
-                            lblProgressDetail.setText(String.format("Completed (เสร็จสิ้น): 100%% • รวมทั้งหมด %,d requests",
-                                    liveRecordsList.size()));
+                            if (lblProgressPercent != null) lblProgressPercent.setText("100.0%");
+                        }
+                        if (lblProgressDetail != null) {
+                            lblProgressDetail.setText(run.status + ": " + run.report.getTotalSamples()
+                                    + " requests. " + (archiveError == null ? "Report saved." : "Report save warning: " + archiveError));
                         }
                     }
-                    refreshSummaryReport();
+                    displayReportData(run.report);
+                    updateOverviewCardsFromReport(run.report);
+                    for (CaseWorkspacePane p : openCasePanes.values()) {
+                        p.refreshReportsIfLoaded();
+                    }
+                    if (globalReportPane != null) {
+                        globalReportPane.reloadReportsAsync();
+                    }
+                    if (archiveError == null) {
+                        run.report = null;
+                        run.endpoints.clear();
+                        run.monitorPoints.clear();
+                        activeRun = null;
+                        releaseCompletedRunData();
+                        selectedSavedRun = archivedFile;
+                        savedLogPage = 0;
+                        loadSavedRunIntoResultsOverlay(archivedFile);
+                    } else {
+                        activeRun = null;
+                    }
+                    if (run.recordLogError != null) showAlert(Alert.AlertType.WARNING, "Request History Incomplete", run.recordLogError);
+                    if (run.error != null) showAlert(Alert.AlertType.ERROR, "Test Execution Error", run.error);
+                    finishingRun = false;
                 });
             }
 
             @Override
             public void onError(Throwable t) {
-                Platform.runLater(() -> {
-                    btnRun.setDisable(false);
-                    btnStop.setDisable(true);
-                    statusPill.setText("● ERROR");
-                    if (lblProgressDetail != null) {
-                        lblProgressDetail.setText("Error occurred: " + t.getMessage());
-                    }
-                    showAlert(Alert.AlertType.ERROR, "Load Test Error", t.getMessage());
-                });
+                if (activeRun != null) activeRun.error = t.toString();
             }
         });
     }
-
     private void stopLoadTest() {
         jmeterManager.stopTest(false);
         if (lblProgressDetail != null) {
-            lblProgressDetail.setText("Stopping test (กำลังหยุด)...");
+            lblProgressDetail.setText("Stopping test...");
         }
     }
 
@@ -5300,8 +6602,7 @@ public class MainViewController {
         for (TestModule m : currentProject.getModules()) {
             if (m.getTestCases() == null) continue;
             for (TestCase tc : m.getTestCases()) {
-                if (tc.getSteps() == null) continue;
-                for (TestStep s : tc.getSteps()) {
+                for (TestStep s : TestStep.walk(tc.getSteps(), false).filter(step -> step.getCondition() == null).toList()) {
                     String fullName = "[" + m.getName() + " > " + tc.getName() + "] " + s.getName();
                     map.put(fullName, idx++);
                     map.put(s.getName(), idx);
@@ -5312,6 +6613,10 @@ public class MainViewController {
     }
 
     private void refreshLiveSummary() {
+        if (!jmeterManager.isRunning() && activeRun == null && selectedSavedRun != null) {
+            loadSavedMonitor();
+            return;
+        }
         liveSummaryList.clear();
         List<StepSummaryStat> list;
         if (timeFilterStartSec != null && timeFilterEndSec != null) {
@@ -5334,23 +6639,155 @@ public class MainViewController {
     }
 
     private void refreshSummaryReport() {
-        refreshLiveSummary();
-        if (metricsCollector != null && metricsCollector.getTotalRequests() > 0) {
-            JMeterReportData liveData = JMeterReportParser.fromLiveCollector(metricsCollector, getProjectStepOrderMap());
-            displayReportData(liveData);
-        } else if (currentSummaryReportData != null && !"Live Test Execution".equals(currentSummaryReportData.getReportSource())) {
-            displayReportData(currentSummaryReportData);
-        } else {
-            File defaultExported = new File("D:/Export/E-Commerce Load Test Suite_bundle/report/html-report");
-            if (defaultExported.exists()) {
-                JMeterReportData expData = JMeterReportParser.parseReportDirectoryOrFile(defaultExported);
-                if (expData != null) {
-                    displayReportData(expData);
-                    return;
+        if (selectedSavedRun != null) {
+            loadSavedRunIntoResultsOverlay(selectedSavedRun);
+        } else if (currentSummaryReportData == null) {
+            displayReportData(new JMeterReportData());
+            if (lblReportSource != null) lblReportSource.setText("No saved test selected.");
+        }
+    }
+
+    private void clearReportDisplay() {
+        reportLoadGeneration++;
+        if (reportReadTask != null) { reportReadTask.cancel(); reportReadTask = null; }
+        displayReportData(new JMeterReportData());
+        currentSummaryReportData = null;
+    }
+
+    private void loadSavedRunIntoResultsOverlay(File file) {
+        if (file == null) return;
+        selectedSavedRun = file;
+        savedLogPage = 0;
+        loadSavedMonitor();
+    }
+
+    private void releaseCompletedRunData() {
+        clearSavedMonitorDisplay();
+        pendingLiveRecords.clear();
+        pendingSnapshot.set(null);
+        metricsCollector.releaseRunData();
+        requestMemoryReclaim();
+    }
+
+    private void clearSavedMonitorDisplay() {
+        monitorLoadGeneration++;
+        allTestRecords.clear();
+        liveRecordsList.clear();
+        if (tblLiveLogs != null) tblLiveLogs.getSelectionModel().clearSelection();
+        if (treeTableLiveLogs != null) treeTableLiveLogs.getSelectionModel().clearSelection();
+        clearLiveLogTree();
+        liveSummaryList.clear();
+        perfHistory.clear();
+        if (seriesVU != null) seriesVU.getData().clear();
+        if (seriesLatency != null) seriesLatency.getData().clear();
+        if (seriesTps != null) seriesTps.getData().clear();
+        if (seriesFailure != null) seriesFailure.getData().clear();
+        timeFilterStartSec = null;
+        timeFilterEndSec = null;
+        if (lblSavedLogPage != null) lblSavedLogPage.setText("");
+    }
+
+    private static class SavedMonitorView {
+        TestRunStorage.Run run;
+        List<SampleResultRecord> records;
+    }
+
+    private void loadSavedMonitor() {
+        if (selectedSavedRun == null || (jmeterManager.isRunning() && !finishingRun)) return;
+        File file = selectedSavedRun;
+        int page = savedLogPage;
+        long generation = ++monitorLoadGeneration;
+        Task<SavedMonitorView> task = new Task<>() {
+            @Override protected SavedMonitorView call() throws Exception {
+                SavedMonitorView view = new SavedMonitorView();
+                view.run = TestRunStorage.load(file);
+                view.records = TestRunStorage.readRecordPage(view.run, page, 500);
+                return view;
+            }
+        };
+        task.setOnSucceeded(event -> {
+            if (generation != monitorLoadGeneration) return;
+            SavedMonitorView view = task.getValue();
+            TestRunStorage.Run run = view.run;
+            savedRequestCount = run.storageId != null ? run.storedRequestCount : run.recordLog == null ? 0 : run.report.getTotalSamples();
+            if (run.report != null) {
+                run.report.setReportSource(TestRunStorage.sourceLabel(file) + " | " + run.description());
+                displayReportData(run.report);
+            }
+            liveSummaryList.clear();
+            if (!run.endpoints.isEmpty()) {
+                for (TestRunStorage.Endpoint endpoint : run.endpoints) {
+                    liveSummaryList.add(StepSummaryStat.fromSaved(endpoint.row, endpoint.method, endpoint.url, endpoint.bytes));
+                }
+            } else if (run.report != null) {
+                for (JMeterSummaryRow row : run.report.getRows()) liveSummaryList.add(StepSummaryStat.fromSaved(row, "", "", 0));
+            }
+            allTestRecords.clear();
+            allTestRecords.addAll(view.records);
+            liveRecordsList.setAll(view.records);
+            timeFilterStartSec = null;
+            timeFilterEndSec = null;
+            applyCombinedLiveLogFilter();
+            rebuildLiveLogTree();
+            perfHistory.clear();
+            for (TestRunStorage.MonitorPoint point : run.monitorPoints) {
+                perfHistory.add(new PerfDataPoint(point.epochSec, point.vu, point.latency, point.tps, point.failureRate));
+            }
+            if (perfHistory.isEmpty() && run.report != null && !run.report.getResponseTimesOverTimeSeries().isEmpty()) {
+                JMeterChartSeries latency = run.report.getResponseTimesOverTimeSeries().get(0);
+                List<JMeterChartPoint> tps = run.report.getTotalTpsSeries().isEmpty() ? List.of() : run.report.getTotalTpsSeries().get(0).getPoints();
+                for (int i = 0; i < latency.getPoints().size(); i++) {
+                    JMeterChartPoint point = latency.getPoints().get(i);
+                    perfHistory.add(new PerfDataPoint(run.startedAt / 1000 + (long) point.getX(), 0, point.getY(),
+                            i < tps.size() ? tps.get(i).getY() : 0, run.report.getFailPct()));
                 }
             }
-            displayReportData(new JMeterReportData());
-        }
+            currentMaxVU = Math.max(10, perfHistory.stream().mapToDouble(p -> p.vu).max().orElse(10));
+            currentMaxLat = Math.max(100, perfHistory.stream().mapToDouble(p -> p.latency).max().orElse(100));
+            currentMaxTps = Math.max(10, perfHistory.stream().mapToDouble(p -> p.tps).max().orElse(10));
+            currentMaxFail = Math.max(10, perfHistory.stream().mapToDouble(p -> p.failureRate).max().orElse(10));
+            updateRightAxisLabels();
+            reapplyChartData();
+            displaySavedRunTotals(run);
+            if (run.report != null) updateOverviewCardsFromReport(run.report);
+            if (lblSavedLogPage != null) {
+                lblSavedLogPage.setText(run.recordLog == null && run.storageId == null
+                        ? "No per-request log stored for this run."
+                        : "Saved requests: page " + (page + 1) + " (" + view.records.size() + " rows, up to 500 per page)");
+            }
+            resultsTabPane.setVisible(true);
+        });
+        task.setOnFailed(event -> {
+            if (generation == monitorLoadGeneration) {
+                lblProgressDetail.setText("Could not load saved report");
+                showAlert(Alert.AlertType.ERROR, "Saved Report Read Failed", task.getException().getMessage());
+            }
+        });
+        Thread reader = new Thread(task, "EchoLoad-Saved-Monitor");
+        reader.setDaemon(true);
+        reader.start();
+    }
+
+    private void displaySavedRunTotals(TestRunStorage.Run run) {
+        if (run == null || run.report == null) return;
+        long bytes = run.totalBytes > 0 ? run.totalBytes : Math.round(run.report.getReceivedKBps() * 1024 * Math.max(1, (run.finishedAt - run.startedAt) / 1000));
+        if (tagActiveVU != null) tagActiveVU.setText("\uD83D\uDC65 0 VU");
+        if (tagTotalRequests != null) tagTotalRequests.setText(String.format("\uD83D\uDCE8 %,d reqs", run.report.getTotalSamples()));
+        if (tagTotalBandwidth != null) tagTotalBandwidth.setText("\uD83C\uDF10 " + formatBytes(bytes));
+        if (tagAvgBandwidth != null) tagAvgBandwidth.setText("\uD83D\uDCE6 " + formatBytes(run.report.getTotalSamples() == 0 ? 0 : bytes / run.report.getTotalSamples()) + "/req");
+        if (lblLegendVU != null) lblLegendVU.setText("0");
+        if (lblLegendLat != null) lblLegendLat.setText(String.format("%.0f ms", run.report.getAvgLatency()));
+        if (lblLegendTps != null) lblLegendTps.setText(String.format("%.1f", run.report.getOverallTps()));
+        if (lblLegendFail != null) lblLegendFail.setText(String.format("%.1f%%", run.report.getFailPct()));
+        if (lblProgressDetail != null) lblProgressDetail.setText("Saved test: " + run.description());
+        if (progressBar != null) progressBar.setProgress(1.0);
+        if (lblProgressPercent != null) lblProgressPercent.setText("100.0%");
+    }
+
+    private void requestMemoryReclaim() {
+        Thread reclaim = new Thread(System::gc, "EchoLoad-Memory-Reclaim");
+        reclaim.setDaemon(true);
+        reclaim.start();
     }
 
     private void exportLiveSummaryCsv() {
@@ -5466,319 +6903,103 @@ public class MainViewController {
     }
 
     private void refreshProjectTree() {
-        Object currentlySelected = projectTreeView != null && projectTreeView.getSelectionModel().getSelectedItem() != null
+        if (projectTreeView == null || currentProject == null) return;
+        Object currentlySelected = projectTreeView.getSelectionModel().getSelectedItem() != null
                 ? projectTreeView.getSelectionModel().getSelectedItem().getValue() : null;
 
-        TreeItem<Object> rootItem = new TreeItem<>(currentProject.getName());
+        String q = txtSidebarSearch != null && txtSidebarSearch.getText() != null
+                ? txtSidebarSearch.getText().trim().toLowerCase(Locale.ROOT) : "";
+
+        TreeItem<Object> rootItem = new TreeItem<>("All Cases");
         rootItem.setExpanded(true);
 
-        for (TestModule module : currentProject.getModules()) {
-            TreeItem<Object> modItem = new TreeItem<>(module);
-            modItem.setExpanded(true);
+        if (currentProject.getModules() != null) {
+            for (TestModule module : currentProject.getModules()) {
+                boolean modMatch = q.isEmpty() || (module.getName() != null && module.getName().toLowerCase(Locale.ROOT).contains(q));
+                TreeItem<Object> modItem = new TreeItem<>(module);
+                modItem.setExpanded(sidebarAllExpanded || !q.isEmpty());
 
-            for (TestCase tc : module.getTestCases()) {
-                TreeItem<Object> caseItem = new TreeItem<>(tc);
-                caseItem.setExpanded(true);
-
-                for (TestStep step : tc.getSteps()) {
-                    TreeItem<Object> stepItem = new TreeItem<>(step);
-                    caseItem.getChildren().add(stepItem);
+                if (module.getTestCases() != null) {
+                    for (TestCase tc : module.getTestCases()) {
+                        boolean caseMatch = modMatch || (tc.getName() != null && tc.getName().toLowerCase(Locale.ROOT).contains(q));
+                        if (caseMatch) {
+                            modItem.getChildren().add(new TreeItem<>(tc));
+                        }
+                    }
                 }
-                modItem.getChildren().add(caseItem);
+                if (modMatch || !modItem.getChildren().isEmpty()) {
+                    rootItem.getChildren().add(modItem);
+                }
             }
-            rootItem.getChildren().add(modItem);
         }
 
-        projectTreeView.setRoot(rootItem);
-        projectTreeView.setShowRoot(true);
-
-        if (currentlySelected != null) {
-            selectTreeItem(currentlySelected);
+        boolean prev = suppressTreeSelection;
+        suppressTreeSelection = true;
+        try {
+            projectTreeView.setRoot(rootItem);
+            projectTreeView.setShowRoot(true);
+            if (currentlySelected != null) {
+                selectTreeItem(currentlySelected);
+            }
+        } finally {
+            suppressTreeSelection = prev;
         }
     }
 
     private void loadStepToEditor(TestStep step) {
-        if (btnStepParentCase != null) {
-            btnStepParentCase.setText(selectedTestCase != null ? "📋 " + selectedTestCase.getName() : "📋 Test Case");
-        }
-        if (lblStepCurrentBadge != null) {
-            lblStepCurrentBadge.setText("📝 " + step.getName());
-        }
-
-        txtStepName.setText(step.getName());
-        chkStepEnabled.setSelected(step.isEnabled());
-        txtDelayMs.setText(String.valueOf(step.getDelayMs()));
+        if (step == null) return;
+        if (txtStepName != null) txtStepName.setText(step.getName());
+        if (chkStepEnabled != null) chkStepEnabled.setSelected(step.isEnabled());
+        if (txtDelayMs != null) txtDelayMs.setText(String.valueOf(step.getDelayMs()));
 
         HttpRequestConfig req = step.getRequest();
-        cmbMethod.setValue(req.getMethod());
-        txtUrl.setText(req.getUrl());
+        if (req != null) {
+            if (cmbMethod != null) cmbMethod.setValue(req.getMethod());
+            if (isLikelyDownloadUrl(req.getUrl()) && req.getTimeoutMs() <= 10000) req.setTimeoutMs(600000);
+            if (txtTimeoutMs != null) txtTimeoutMs.setText(String.valueOf(req.getTimeoutMs()));
 
-        tblHeaders.setItems(FXCollections.observableArrayList(req.getHeaders()));
-        tblParams.setItems(FXCollections.observableArrayList(req.getQueryParams()));
-        if (tblPathVars != null) {
-            tblPathVars.setItems(FXCollections.observableArrayList(req.getPathVariables()));
+            if (tblHeaders != null) tblHeaders.setItems(FXCollections.observableArrayList(req.getHeaders()));
+            if (tblParams != null) tblParams.setItems(FXCollections.observableArrayList(req.getQueryParams()));
+            if (tblPathVars != null) tblPathVars.setItems(FXCollections.observableArrayList(req.getPathVariables()));
+
+            if (txtUrl != null) txtUrl.setText(req.getUrl());
             syncPathVariablesFromUrl(req.getUrl());
+
+            if (cmbBodyType != null) cmbBodyType.setValue(req.getBodyType());
+            if (txtBodyContent != null) txtBodyContent.setText(req.getBody() != null ? req.getBody() : "");
         }
 
-        cmbBodyType.setValue(req.getBodyType());
-        txtBodyContent.setText(req.getBody() != null ? req.getBody() : "");
-
-        tblExtractors.setItems(FXCollections.observableArrayList(step.getExtractors()));
-        if (txtPostScript != null) {
-            txtPostScript.setText(step.getPostScript() != null ? step.getPostScript() : "");
-        }
-        tblAssertions.setItems(FXCollections.observableArrayList(step.getAssertions()));
+        if (tblExtractors != null) tblExtractors.setItems(FXCollections.observableArrayList(step.getExtractors()));
+        if (txtPostScript != null) txtPostScript.setText(step.getPostScript() != null ? step.getPostScript() : "");
+        if (tblAssertions != null) tblAssertions.setItems(FXCollections.observableArrayList(step.getAssertions()));
         updateEnvironmentButtonText();
-    }
-
-    private void updateTestModeDescription(String mode) {
-        if (lblTestModeDesc == null) return;
-        if (mode == null || mode.startsWith("0")) {
-            lblTestModeDesc.setText("🛠️ Custom Mode: กำหนดจำนวนผู้ใช้ (Virtual Users), Ramp-up และระยะเวลา/รอบการทดสอบตามที่คุณต้องการได้อย่างอิสระ");
-        } else if (mode.startsWith("1")) {
-            lblTestModeDesc.setText("⚡ Smoke Test: ยิงโหลดขั้นต่ำ (2 Users, Ramp-up 1s, 1 รอบ) เพื่อตรวจสอบว่า API และ Flow ทั้งหมดทำงานได้ถูกต้อง ไม่มีข้อผิดพลาดก่อนทดสอบจริง");
-        } else if (mode.startsWith("2")) {
-            lblTestModeDesc.setText("📈 Average Load Test: จำลองการใช้งานตามสภาวะปกติ (50 Users, Ramp-up 20s, ระยะเวลา 180s) เพื่อวัดค่า Latency และ Throughput (TPS) มาตรฐาน");
-        } else if (mode.startsWith("3")) {
-            lblTestModeDesc.setText("🚀 Spike Test: จำลองการมีผู้ใช้แห่เข้าสู่ระบบพร้อมกันฉับพลัน (200 Users, Ramp-up 2s, ระยะเวลา 60s) เพื่อดูการรับมือทราฟฟิกกระชากและความเสถียร");
-        } else if (mode.startsWith("4")) {
-            lblTestModeDesc.setText("💥 Stress Test: ยิงโหลดสูงกว่าปกติเพื่อหาขีดจำกัดสูงสุดและจุดคอขวด (300 Users, Ramp-up 60s, ระยะเวลา 300s) และดูพฤติกรรมเมื่อระบบรับโหลดเกินพิกัด");
-        } else if (mode.startsWith("5")) {
-            lblTestModeDesc.setText("⏱️ Soak / Endurance Test: จำลองโหลดต่อเนื่องเป็นเวลานาน (50 Users, Ramp-up 30s, ระยะเวลา 1800s / 30 นาที) เพื่อตรวจหาการสะสม Resource หรือ Memory Leak");
-        } else {
-            lblTestModeDesc.setText("🛠️ Custom Mode: กำหนดจำนวนผู้ใช้ (Virtual Users), Ramp-up และระยะเวลา/รอบการทดสอบตามที่คุณต้องการได้อย่างอิสระ");
-        }
-    }
-
-    private void onTestModeSelected(String mode) {
-        if (mode == null || isUpdatingTestMode) return;
-        updateTestModeDescription(mode);
-        currentProject.getVuserConfig().setTestMode(mode);
-
-        if (mode.startsWith("0")) {
-            return;
-        }
-
-        isUpdatingTestMode = true;
-        try {
-            if (mode.startsWith("1")) {
-                // Smoke Test
-                txtThreadCount.setText("2");
-                txtRampUp.setText("1");
-                rdoIterations.setSelected(true);
-                txtLoopCount.setText("1");
-                txtLoopCount.setDisable(false);
-                txtDuration.setDisable(true);
-                currentProject.getVuserConfig().setThreadCount(2);
-                currentProject.getVuserConfig().setRampUpSeconds(1);
-                currentProject.getVuserConfig().setDurationBased(false);
-                currentProject.getVuserConfig().setLoopCount(1);
-            } else if (mode.startsWith("2")) {
-                // Average Load Test
-                txtThreadCount.setText("50");
-                txtRampUp.setText("20");
-                rdoDuration.setSelected(true);
-                txtDuration.setText("180");
-                txtDuration.setDisable(false);
-                txtLoopCount.setDisable(true);
-                currentProject.getVuserConfig().setThreadCount(50);
-                currentProject.getVuserConfig().setRampUpSeconds(20);
-                currentProject.getVuserConfig().setDurationBased(true);
-                currentProject.getVuserConfig().setDurationSeconds(180);
-            } else if (mode.startsWith("3")) {
-                // Spike Test
-                txtThreadCount.setText("200");
-                txtRampUp.setText("2");
-                rdoDuration.setSelected(true);
-                txtDuration.setText("60");
-                txtDuration.setDisable(false);
-                txtLoopCount.setDisable(true);
-                currentProject.getVuserConfig().setThreadCount(200);
-                currentProject.getVuserConfig().setRampUpSeconds(2);
-                currentProject.getVuserConfig().setDurationBased(true);
-                currentProject.getVuserConfig().setDurationSeconds(60);
-            } else if (mode.startsWith("4")) {
-                // Stress Test
-                txtThreadCount.setText("300");
-                txtRampUp.setText("60");
-                rdoDuration.setSelected(true);
-                txtDuration.setText("300");
-                txtDuration.setDisable(false);
-                txtLoopCount.setDisable(true);
-                currentProject.getVuserConfig().setThreadCount(300);
-                currentProject.getVuserConfig().setRampUpSeconds(60);
-                currentProject.getVuserConfig().setDurationBased(true);
-                currentProject.getVuserConfig().setDurationSeconds(300);
-            } else if (mode.startsWith("5")) {
-                // Soak / Endurance Test
-                txtThreadCount.setText("50");
-                txtRampUp.setText("30");
-                rdoDuration.setSelected(true);
-                txtDuration.setText("1800");
-                txtDuration.setDisable(false);
-                txtLoopCount.setDisable(true);
-                currentProject.getVuserConfig().setThreadCount(50);
-                currentProject.getVuserConfig().setRampUpSeconds(30);
-                currentProject.getVuserConfig().setDurationBased(true);
-                currentProject.getVuserConfig().setDurationSeconds(1800);
-            }
-        } finally {
-            isUpdatingTestMode = false;
-        }
-    }
-
-    private void switchToCustomMode() {
-        if (isUpdatingTestMode || cmbTestMode == null) return;
-        isUpdatingTestMode = true;
-        try {
-            String customOption = cmbTestMode.getItems().get(0);
-            cmbTestMode.setValue(customOption);
-            updateTestModeDescription(customOption);
-            currentProject.getVuserConfig().setTestMode(customOption);
-        } finally {
-            isUpdatingTestMode = false;
-        }
-    }
-
-    private void loadVUserToForm() {
-        if (currentProject == null) return;
-        if (currentProject.getVuserConfig() == null) {
-            currentProject.setVuserConfig(new VUserConfig());
-        }
-        VUserConfig cfg = currentProject.getVuserConfig();
-        isLoadingVUserForm = true;
-        isUpdatingTestMode = true;
-        try {
-            if (txtThreadCount != null) txtThreadCount.setText(String.valueOf(cfg.getThreadCount()));
-            if (txtRampUp != null) txtRampUp.setText(String.valueOf(cfg.getRampUpSeconds()));
-            if (rdoIterations != null) rdoIterations.setSelected(!cfg.isDurationBased());
-            if (rdoDuration != null) rdoDuration.setSelected(cfg.isDurationBased());
-            if (txtLoopCount != null) txtLoopCount.setText(String.valueOf(cfg.getLoopCount()));
-            if (txtDuration != null) txtDuration.setText(String.valueOf(cfg.getDurationSeconds()));
-            if (txtDuration != null) txtDuration.setDisable(!cfg.isDurationBased());
-            if (txtLoopCount != null) txtLoopCount.setDisable(cfg.isDurationBased());
-
-            if (cmbTestMode != null && cmbTestMode.getItems() != null && !cmbTestMode.getItems().isEmpty()) {
-                String savedMode = cfg.getTestMode();
-                String matched = cmbTestMode.getItems().get(0);
-                for (String item : cmbTestMode.getItems()) {
-                    if (savedMode != null && !savedMode.isEmpty() && item.startsWith(savedMode.substring(0, Math.min(2, savedMode.length())))) {
-                        matched = item;
-                        break;
-                    }
-                }
-                cmbTestMode.setValue(matched);
-                updateTestModeDescription(matched);
-            }
-
-            if (chkUseCsv != null) chkUseCsv.setSelected(cfg.isUseCsvData());
-            if (txtCsvPath != null) txtCsvPath.setText(cfg.getCsvFilePath() != null ? cfg.getCsvFilePath() : "");
-            if (txtCsvVariables != null) txtCsvVariables.setText(cfg.getCsvVariableNames() != null ? cfg.getCsvVariableNames() : "");
-            if (cmbDelimiter != null) cmbDelimiter.setValue(cfg.getCsvDelimiter());
-            if (chkRecycleEof != null) chkRecycleEof.setSelected(cfg.isRecycleOnEOF());
-            if (chkStopThreadEof != null) chkStopThreadEof.setSelected(cfg.isStopThreadOnEOF());
-
-            if (cfg.getCsvFilePath() != null && !cfg.getCsvFilePath().isEmpty()) {
-                File csvFile = new File(cfg.getCsvFilePath());
-                if (csvFile.exists()) {
-                    loadCsvPreview(csvFile, cfg.getCsvDelimiter());
-                }
-            }
-        } finally {
-            isUpdatingTestMode = false;
-            isLoadingVUserForm = false;
-        }
-    }
-
-    private void syncVUserFromForm() {
-        if (currentProject == null) return;
-        if (currentProject.getVuserConfig() == null) {
-            currentProject.setVuserConfig(new VUserConfig());
-        }
-        VUserConfig cfg = currentProject.getVuserConfig();
-        if (chkUseCsv != null) cfg.setUseCsvData(chkUseCsv.isSelected());
-        if (txtCsvPath != null && txtCsvPath.getText() != null) cfg.setCsvFilePath(txtCsvPath.getText().trim());
-        if (txtCsvVariables != null && txtCsvVariables.getText() != null) cfg.setCsvVariableNames(txtCsvVariables.getText().trim());
-        if (cmbDelimiter != null && cmbDelimiter.getValue() != null) cfg.setCsvDelimiter(cmbDelimiter.getValue());
-        if (chkRecycleEof != null) cfg.setRecycleOnEOF(chkRecycleEof.isSelected());
-        if (chkStopThreadEof != null) cfg.setStopThreadOnEOF(chkStopThreadEof.isSelected());
-        if (rdoDuration != null) cfg.setDurationBased(rdoDuration.isSelected());
-        if (txtThreadCount != null && !txtThreadCount.getText().isBlank()) {
-            try { cfg.setThreadCount(Integer.parseInt(txtThreadCount.getText().replaceAll("[^0-9]", ""))); } catch (Exception ignored) {}
-        }
-        if (txtRampUp != null && !txtRampUp.getText().isBlank()) {
-            try { cfg.setRampUpSeconds(Integer.parseInt(txtRampUp.getText().replaceAll("[^0-9]", ""))); } catch (Exception ignored) {}
-        }
-        if (txtLoopCount != null && !txtLoopCount.getText().isBlank()) {
-            try { cfg.setLoopCount(Integer.parseInt(txtLoopCount.getText().replaceAll("[^0-9]", ""))); } catch (Exception ignored) {}
-        }
-        if (txtDuration != null && !txtDuration.getText().isBlank()) {
-            try { cfg.setDurationSeconds(Integer.parseInt(txtDuration.getText().replaceAll("[^0-9]", ""))); } catch (Exception ignored) {}
-        }
-        if (cmbTestMode != null && cmbTestMode.getValue() != null) {
-            cfg.setTestMode(cmbTestMode.getValue());
-        }
+        updateEditApiTabBadges();
     }
 
     private void autoSaveProjectSilently() {
-        if (isLoadingVUserForm) return;
-        syncVUserFromForm();
         try {
             ProjectStorage.saveSystemProject(currentProject);
         } catch (Exception ignored) {
         }
     }
 
-    private void loadCsvPreview(File file, String delimiter) {
-        if (!file.exists()) return;
-        try {
-            CsvHelper.CsvPreviewData data = CsvHelper.loadPreview(file, delimiter, 50);
-            tblCsvPreview.getColumns().clear();
-            tblCsvPreview.getItems().clear();
-
-            for (int i = 0; i < data.getHeaders().size(); i++) {
-                final int colIdx = i;
-                TableColumn<ObservableList<String>, String> col = new TableColumn<>(data.getHeaders().get(i));
-                col.setCellValueFactory(param -> {
-                    ObservableList<String> row = param.getValue();
-                    return new SimpleStringProperty(colIdx < row.size() ? row.get(colIdx) : "");
-                });
-                col.setPrefWidth(120);
-                tblCsvPreview.getColumns().add(col);
-            }
-
-            for (List<String> row : data.getRows()) {
-                tblCsvPreview.getItems().add(FXCollections.observableArrayList(row));
-            }
-
-            // Auto fill variable names if empty
-            if (txtCsvVariables.getText() == null || txtCsvVariables.getText().trim().isEmpty()) {
-                String headersJoined = String.join(",", data.getHeaders());
-                txtCsvVariables.setText(headersJoined);
-                if (currentProject != null && currentProject.getVuserConfig() != null) {
-                    currentProject.getVuserConfig().setCsvVariableNames(headersJoined);
-                }
-            }
-        } catch (Exception e) {
-            showAlert(Alert.AlertType.WARNING, "CSV Preview Warning", "Could not preview CSV: " + e.getMessage());
-        }
-    }
-
     private void handleSaveProject() {
         syncCurrentStepTablesToModel();
-        syncVUserFromForm();
         try {
             ProjectStorage.saveSystemProject(currentProject);
-            showAlert(Alert.AlertType.INFORMATION, "Saved", "Project and all test cases saved to system storage:\n"
-                    + ProjectStorage.getSystemProjectFile().getAbsolutePath());
         } catch (Exception e) {
             showAlert(Alert.AlertType.ERROR, "Save Failed", e.getMessage());
         }
     }
 
     public void handleCloseRequest(WindowEvent event) {
+        if (jmeterManager.isRunning() || (activeRun != null && activeRun.report == null)) {
+            event.consume();
+            stopLoadTest();
+            showAlert(Alert.AlertType.INFORMATION, "Saving Test", "Wait for the test to stop and save its report, then close the application.");
+            return;
+        }
         syncCurrentStepTablesToModel();
-        syncVUserFromForm();
         try {
             ProjectStorage.saveSystemProject(currentProject);
         } catch (Exception e) {
@@ -5787,43 +7008,10 @@ public class MainViewController {
         }
     }
 
-    private void handleSaveCase() {
-        syncCurrentStepTablesToModel();
-        TestCase testCase = getSelectedTestCase();
-        if (testCase == null) {
-            showAlert(Alert.AlertType.INFORMATION, "Save Case", "Select a test case or one of its steps first.");
-            return;
-        }
-
-        FileChooser chooser = new FileChooser();
-        chooser.setTitle("Save Test Case");
-        chooser.setInitialFileName(safeFileName(testCase.getName()) + ".json");
-        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Test Case JSON", "*.json"));
-        File file = chooser.showSaveDialog(primaryStage);
-        if (file == null) return;
-
-        try {
-            ProjectStorage.saveTestCase(testCase, file);
-            showAlert(Alert.AlertType.INFORMATION, "Case Saved", "Saved test case to: " + file.getAbsolutePath());
-        } catch (Exception ex) {
-            showAlert(Alert.AlertType.ERROR, "Save Case Failed", ex.getMessage());
-        }
-    }
-
-    private TestCase getSelectedTestCase() {
-        if (projectTreeView == null) return null;
-        TreeItem<Object> selected = projectTreeView.getSelectionModel().getSelectedItem();
-        if (selected == null) return null;
-        if (selected.getValue() instanceof TestCase testCase) return testCase;
-        if (selected.getValue() instanceof TestStep step) return findCaseContainingStep(step);
-        return null;
-    }
-
     private String safeFileName(String name) {
         String safe = name == null || name.isBlank() ? "test-case" : name;
         return safe.replaceAll("[\\\\/:*?\"<>|]", "_");
     }
-
     private void handleOpenProject() {
         FileChooser chooser = new FileChooser();
         chooser.setTitle("Open Load Test Project");
@@ -5832,10 +7020,21 @@ public class MainViewController {
         if (file != null) {
             try {
                 currentProject = ProjectStorage.loadProject(file);
+                ensureUniqueProjectIds();
                 ensureEnvironmentProfiles();
                 updateEnvironmentButtonText();
+                suppressPlusTabCreation = true;
+                try {
+                    openCaseTabs.clear();
+                    openCasePanes.clear();
+                    if (workspaceTabPane != null) {
+                        workspaceTabPane.getTabs().removeIf(t -> t != plusTab);
+                    }
+                } finally {
+                    suppressPlusTabCreation = false;
+                }
                 refreshProjectTree();
-                loadVUserToForm();
+                openInitialCaseTab();
                 showAlert(Alert.AlertType.INFORMATION, "Project Loaded", "Loaded project: " + currentProject.getName());
             } catch (Exception e) {
                 showAlert(Alert.AlertType.ERROR, "Load Failed", e.getMessage());
@@ -5845,7 +7044,6 @@ public class MainViewController {
 
     private void handleExportJMeterZip() {
         syncCurrentStepTablesToModel();
-        syncVUserFromForm();
         if (currentProject == null) {
             showAlert(Alert.AlertType.WARNING, "Export Warning", "No project loaded to export.");
             return;
@@ -5860,20 +7058,12 @@ public class MainViewController {
         chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("ZIP Archive (*.zip)", "*.zip"));
 
         File targetFile = chooser.showSaveDialog(primaryStage);
-        if (targetFile == null) {
-            return;
-        }
+        if (targetFile == null) return;
 
         try {
             jmeterManager.exportProjectToZip(currentProject, targetFile);
             showAlert(Alert.AlertType.INFORMATION, "Export Successful",
-                    "JMeter bundle exported successfully to:\n" + targetFile.getAbsolutePath() +
-                    "\n\nInside the ZIP:\n" +
-                    "- " + baseName + ".jmx (JMeter Test Plan XML)\n" +
-                    "- CSV data files (if configured)\n" +
-                    "- run.bat & run.sh (CLI test runners with HTML report generator)\n" +
-                    "- README.md (Instructions to run in GUI / CLI)\n" +
-                    "- " + baseName + ".json (EchoLoad Project Backup)");
+                    "JMeter bundle exported successfully to:\n" + targetFile.getAbsolutePath());
         } catch (Exception ex) {
             showAlert(Alert.AlertType.ERROR, "Export Failed", "Error exporting JMeter package: " + ex.getMessage());
         }
@@ -5915,8 +7105,8 @@ public class MainViewController {
         if (primaryStage != null && primaryStage.getScene() != null) {
             dialog.getDialogPane().getStylesheets().addAll(primaryStage.getScene().getStylesheets());
         }
-        dialog.setTitle("Environment Settings");
-        dialog.setHeaderText("Select Base URL and variables for Test Request / Load Test");
+        dialog.setTitle("Environment Settings (ENV)");
+        dialog.setHeaderText("Configure Environments, Base URLs, and Variables (selectable per Test Case)");
 
         ComboBox<EnvironmentProfile> profiles = new ComboBox<>(FXCollections.observableArrayList(currentProject.getEnvironments()));
         profiles.setMaxWidth(Double.MAX_VALUE);
@@ -5932,7 +7122,11 @@ public class MainViewController {
         VBox.setVgrow(variables, Priority.ALWAYS);
 
         TableColumn<KeyValuePair, Boolean> colEn = new TableColumn<>("En");
-        colEn.setCellValueFactory(cell -> new SimpleBooleanProperty(cell.getValue().isEnabled()));
+        colEn.setCellValueFactory(cell -> {
+            SimpleBooleanProperty prop = new SimpleBooleanProperty(cell.getValue().isEnabled());
+            prop.addListener((obs, o, n) -> cell.getValue().setEnabled(n));
+            return prop;
+        });
         colEn.setCellFactory(CheckBoxTableCell.forTableColumn(colEn));
         colEn.setPrefWidth(45);
 
@@ -5956,9 +7150,7 @@ public class MainViewController {
             if (profile == null) return;
             variables.edit(-1, null);
             String name = txtName.getText() == null ? "" : txtName.getText().trim();
-            if (!name.isEmpty()) {
-                profile.setName(name);
-            }
+            if (!name.isEmpty()) profile.setName(name);
             profile.setBaseUrl(txtBaseUrl.getText() == null ? "" : txtBaseUrl.getText().trim());
             profile.setVariables(new ArrayList<>(variables.getItems()));
         };
@@ -5972,51 +7164,23 @@ public class MainViewController {
 
         profiles.valueProperty().addListener((obs, oldValue, newValue) -> {
             if (isUpdatingCombo[0]) return;
-            if (oldValue != null) {
-                saveCurrentFormToProfile.accept(oldValue);
-            }
-            if (newValue != null) {
-                loadProfile.accept(newValue);
-            }
+            if (oldValue != null) saveCurrentFormToProfile.accept(oldValue);
+            if (newValue != null) loadProfile.accept(newValue);
         });
 
-        if (profiles.getValue() != null) {
-            loadProfile.accept(profiles.getValue());
-        }
+        if (profiles.getValue() != null) loadProfile.accept(profiles.getValue());
 
-        Button btnNew = new Button("+ New");
+        Button btnNew = new Button("+ New Env");
         btnNew.getStyleClass().add("btn-action-small");
         btnNew.setOnAction(event -> {
             saveCurrentFormToProfile.accept(profiles.getValue());
-            EnvironmentProfile profile = new EnvironmentProfile("New Environment", "http://localhost:3333");
+            EnvironmentProfile profile = new EnvironmentProfile("STG-" + (currentProject.getEnvironments().size() + 1), "http://localhost:3333");
             currentProject.getEnvironments().add(profile);
             isUpdatingCombo[0] = true;
             profiles.setItems(FXCollections.observableArrayList(currentProject.getEnvironments()));
             profiles.setValue(profile);
             isUpdatingCombo[0] = false;
             loadProfile.accept(profile);
-        });
-
-        Button btnSaveProfile = new Button("💾 บันทึก Env");
-        btnSaveProfile.getStyleClass().add("btn-action-small");
-        btnSaveProfile.setOnAction(event -> {
-            EnvironmentProfile profile = profiles.getValue();
-            if (profile == null) return;
-            saveCurrentFormToProfile.accept(profile);
-            currentProject.setActiveEnvironment(profile.getName());
-            currentProject.setBaseUrl(profile.getBaseUrl());
-            updateEnvironmentButtonText();
-            isUpdatingCombo[0] = true;
-            int selIdx = profiles.getSelectionModel().getSelectedIndex();
-            profiles.setItems(FXCollections.observableArrayList(currentProject.getEnvironments()));
-            if (selIdx >= 0 && selIdx < profiles.getItems().size()) {
-                profiles.getSelectionModel().select(selIdx);
-            }
-            isUpdatingCombo[0] = false;
-            try {
-                ProjectStorage.saveSystemProject(currentProject);
-            } catch (Exception ignored) {}
-            showAlert(Alert.AlertType.INFORMATION, "Environment Saved", "บันทึก Environment '" + profile.getName() + "' เรียบร้อยแล้ว");
         });
 
         Button btnDelete = new Button("Delete");
@@ -6051,24 +7215,22 @@ public class MainViewController {
             if (selected != null) variables.getItems().remove(selected);
         });
 
-        HBox profileActions = new HBox(8, profiles, btnNew, btnSaveProfile, btnDelete);
+        HBox profileActions = new HBox(8, profiles, btnNew, btnDelete);
         HBox.setHgrow(profiles, Priority.ALWAYS);
         HBox urlRow = new HBox(8, new Label("Name:"), txtName, new Label("Base URL:"), txtBaseUrl);
         HBox.setHgrow(txtName, Priority.ALWAYS);
         HBox.setHgrow(txtBaseUrl, Priority.ALWAYS);
         HBox variableActions = new HBox(8, btnAddVariable, btnRemoveVariable);
-        VBox content = new VBox(10, profileActions, urlRow, new Label("Environment Variables"), variables, variableActions);
+        VBox content = new VBox(10, profileActions, urlRow, new Label("Environment Variables (use as ${var})"), variables, variableActions);
         content.setPadding(new Insets(8));
         content.setPrefSize(760, 500);
 
         dialog.getDialogPane().setContent(content);
-
-        ButtonType btnSaveType = new ButtonType("💾 บันทึก (Save)", ButtonBar.ButtonData.OK_DONE);
+        ButtonType btnSaveType = new ButtonType("Save Environments", ButtonBar.ButtonData.OK_DONE);
         dialog.getDialogPane().getButtonTypes().setAll(btnSaveType, ButtonType.CANCEL);
-
         Button btnDialogSave = (Button) dialog.getDialogPane().lookupButton(btnSaveType);
         if (btnDialogSave != null) {
-            btnDialogSave.getStyleClass().add("btn-primary");
+            btnDialogSave.getStyleClass().add("btn-purple");
             btnDialogSave.setDefaultButton(true);
         }
 
@@ -6080,6 +7242,7 @@ public class MainViewController {
                     currentProject.setActiveEnvironment(profile.getName());
                     currentProject.setBaseUrl(profile.getBaseUrl());
                     updateEnvironmentButtonText();
+                    refreshAllCaseEnvAndData();
                     try {
                         ProjectStorage.saveSystemProject(currentProject);
                     } catch (Exception ignored) {}
@@ -6090,9 +7253,8 @@ public class MainViewController {
 
         dialog.showAndWait();
     }
-
     private void updateEnvironmentButtonText() {
-        String active = currentProject != null ? currentProject.getActiveEnvironment() : null;
+        String active = resolveActiveEnvNameForStep();
         EnvironmentProfile profile = findEnvironment(active);
         String baseUrl = profile != null && profile.getBaseUrl() != null && !profile.getBaseUrl().isBlank()
                 ? profile.getBaseUrl().trim()
@@ -6100,41 +7262,43 @@ public class MainViewController {
         String envName = profile != null ? profile.getName() : (active != null ? active : "Default");
 
         if (btnEnvironment != null) {
-            if (active != null && !active.isBlank()) {
-                if (!baseUrl.isEmpty()) {
-                    btnEnvironment.setText("⚙ " + active + " (" + baseUrl + ")");
-                } else {
-                    btnEnvironment.setText("⚙ " + active);
-                }
-            } else {
-                btnEnvironment.setText("⚙ Environments");
-            }
+            btnEnvironment.setText("\u2699 Environments (" + (currentProject.getEnvironments() != null ? currentProject.getEnvironments().size() : 1) + ")");
         }
 
         if (lblBaseUrlBadge != null) {
             if (!baseUrl.isEmpty()) {
-                lblBaseUrlBadge.setText("🌐 " + baseUrl);
-                lblBaseUrlBadge.setTooltip(new Tooltip("Active Base URL (" + envName + ")\nสามารถระบุเป็น Path เช่น /api/... ได้\nคลิกเพื่อเปลี่ยน Environment / Base URL"));
+                lblBaseUrlBadge.setText(baseUrl);
+                lblBaseUrlBadge.setTooltip(new Tooltip("Environment (" + envName + "): " + baseUrl + "\nClick to manage Environments"));
             } else {
-                lblBaseUrlBadge.setText("🌐 (No Base URL)");
-                lblBaseUrlBadge.setTooltip(new Tooltip("ยังไม่ได้กำหนด Base URL\nคลิกเพื่อตั้งค่าใน Environment"));
+                lblBaseUrlBadge.setText("(" + envName + ")");
+                lblBaseUrlBadge.setTooltip(new Tooltip("Environment (" + envName + ") has no Base URL set.\nClick to manage Environments"));
             }
         }
     }
 
     private void deleteTreeItem(Object item) {
         if (item instanceof TestModule m) {
+            if (m.getTestCases() != null) {
+                for (TestCase tc : new ArrayList<>(m.getTestCases())) {
+                    closeCaseTabIfOpen(tc);
+                }
+            }
             currentProject.getModules().remove(m);
         } else if (item instanceof TestCase tc) {
+            closeCaseTabIfOpen(tc);
             for (TestModule mod : currentProject.getModules()) {
                 mod.getTestCases().remove(tc);
             }
-        } else if (item instanceof TestStep step) {
-            for (TestModule mod : currentProject.getModules()) {
-                for (TestCase tc : mod.getTestCases()) {
-                    tc.getSteps().remove(step);
-                }
-            }
+        }
+    }
+
+    private void closeCaseTabIfOpen(TestCase tc) {
+        if (tc == null) return;
+        Tab tab = openCaseTabs.remove(tc.getId());
+        openCasePanes.remove(tc.getId());
+        if (tab != null && workspaceTabPane != null && workspaceTabPane.getTabs().contains(tab)) {
+            selectAdjacentTabBeforeClose(tab);
+            workspaceTabPane.getTabs().remove(tab);
         }
     }
 
@@ -6148,7 +7312,7 @@ public class MainViewController {
     private TestCase findCaseContainingStep(TestStep step) {
         for (TestModule m : currentProject.getModules()) {
             for (TestCase tc : m.getTestCases()) {
-                if (tc.getSteps().contains(step)) return tc;
+                if (TestStep.walk(tc.getSteps(), false).anyMatch(s -> s == step)) return tc;
             }
         }
         return null;
@@ -6156,14 +7320,11 @@ public class MainViewController {
 
     private boolean isValidTreeDrop(Object src, Object dst) {
         if (src == null || dst == null || src == dst) return false;
-        if (src instanceof TestStep) {
-            return dst instanceof TestStep || dst instanceof TestCase;
-        }
         if (src instanceof TestCase) {
             return dst instanceof TestCase || dst instanceof TestModule;
         }
         if (src instanceof TestModule) {
-            return dst instanceof TestModule || (dst instanceof String && dst.equals(currentProject.getName()));
+            return dst instanceof TestModule || (dst instanceof String);
         }
         return false;
     }
@@ -6171,56 +7332,7 @@ public class MainViewController {
     private boolean executeTreeDrop(Object src, Object dst, boolean dropAfter) {
         if (src == null || dst == null || src == dst) return false;
 
-        if (src instanceof TestStep step) {
-            TestCase srcCase = findCaseContainingStep(step);
-            if (srcCase == null) return false;
-
-            if (dst instanceof TestStep targetStep) {
-                TestCase targetCase = findCaseContainingStep(targetStep);
-                if (targetCase == null) return false;
-
-                if (srcCase == targetCase) {
-                    int srcIdx = srcCase.getSteps().indexOf(step);
-                    int targetIdx = targetCase.getSteps().indexOf(targetStep);
-                    if (srcIdx < 0 || targetIdx < 0 || srcIdx == targetIdx) return false;
-
-                    srcCase.getSteps().remove(srcIdx);
-                    if (srcIdx < targetIdx) {
-                        targetIdx--;
-                    }
-                    int insertIdx = dropAfter ? targetIdx + 1 : targetIdx;
-                    insertIdx = Math.max(0, Math.min(insertIdx, srcCase.getSteps().size()));
-                    srcCase.getSteps().add(insertIdx, step);
-                } else {
-                    srcCase.getSteps().remove(step);
-                    int targetIdx = targetCase.getSteps().indexOf(targetStep);
-                    int insertIdx = dropAfter ? targetIdx + 1 : targetIdx;
-                    insertIdx = Math.max(0, Math.min(insertIdx, targetCase.getSteps().size()));
-                    targetCase.getSteps().add(insertIdx, step);
-                }
-
-                if (selectedTestCase == srcCase || selectedTestCase == targetCase) {
-                    caseStepsList.setAll(selectedTestCase.getSteps());
-                    updateCaseSummary(selectedTestCase);
-                }
-                refreshProjectTree();
-                selectTreeItem(step);
-                return true;
-
-            } else if (dst instanceof TestCase targetCase) {
-                srcCase.getSteps().remove(step);
-                targetCase.getSteps().add(step);
-
-                if (selectedTestCase == srcCase || selectedTestCase == targetCase) {
-                    caseStepsList.setAll(selectedTestCase.getSteps());
-                    updateCaseSummary(selectedTestCase);
-                }
-                refreshProjectTree();
-                selectTreeItem(step);
-                return true;
-            }
-
-        } else if (src instanceof TestCase tc) {
+        if (src instanceof TestCase tc) {
             TestModule srcMod = findModuleContainingCase(tc);
             if (srcMod == null) return false;
 
@@ -6232,11 +7344,8 @@ public class MainViewController {
                     int srcIdx = srcMod.getTestCases().indexOf(tc);
                     int targetIdx = targetMod.getTestCases().indexOf(targetCase);
                     if (srcIdx < 0 || targetIdx < 0 || srcIdx == targetIdx) return false;
-
                     srcMod.getTestCases().remove(srcIdx);
-                    if (srcIdx < targetIdx) {
-                        targetIdx--;
-                    }
+                    if (srcIdx < targetIdx) targetIdx--;
                     int insertIdx = dropAfter ? targetIdx + 1 : targetIdx;
                     insertIdx = Math.max(0, Math.min(insertIdx, srcMod.getTestCases().size()));
                     srcMod.getTestCases().add(insertIdx, tc);
@@ -6247,56 +7356,37 @@ public class MainViewController {
                     insertIdx = Math.max(0, Math.min(insertIdx, targetMod.getTestCases().size()));
                     targetMod.getTestCases().add(insertIdx, tc);
                 }
-
-                if (selectedTestModule == srcMod || selectedTestModule == targetMod) {
-                    moduleCasesList.setAll(selectedTestModule.getTestCases());
-                    updateModuleSummary(selectedTestModule);
-                }
                 refreshProjectTree();
                 selectTreeItem(tc);
                 return true;
-
             } else if (dst instanceof TestModule targetMod) {
                 srcMod.getTestCases().remove(tc);
                 targetMod.getTestCases().add(tc);
-
-                if (selectedTestModule == srcMod || selectedTestModule == targetMod) {
-                    moduleCasesList.setAll(selectedTestModule.getTestCases());
-                    updateModuleSummary(selectedTestModule);
-                }
                 refreshProjectTree();
                 selectTreeItem(tc);
                 return true;
             }
-
         } else if (src instanceof TestModule mod) {
             if (dst instanceof TestModule targetMod) {
                 int srcIdx = currentProject.getModules().indexOf(mod);
                 int targetIdx = currentProject.getModules().indexOf(targetMod);
                 if (srcIdx < 0 || targetIdx < 0 || srcIdx == targetIdx) return false;
-
                 currentProject.getModules().remove(srcIdx);
-                if (srcIdx < targetIdx) {
-                    targetIdx--;
-                }
+                if (srcIdx < targetIdx) targetIdx--;
                 int insertIdx = dropAfter ? targetIdx + 1 : targetIdx;
                 insertIdx = Math.max(0, Math.min(insertIdx, currentProject.getModules().size()));
                 currentProject.getModules().add(insertIdx, mod);
-
                 refreshProjectTree();
                 selectTreeItem(mod);
                 return true;
-
-            } else if (dst instanceof String && dst.equals(currentProject.getName())) {
+            } else if (dst instanceof String) {
                 currentProject.getModules().remove(mod);
                 currentProject.getModules().add(mod);
-
                 refreshProjectTree();
                 selectTreeItem(mod);
                 return true;
             }
         }
-
         return false;
     }
 
@@ -6677,7 +7767,7 @@ public class MainViewController {
 
         TableColumn<KeyValuePair, String> colKey = new TableColumn<>("Key (Path Variable)");
         colKey.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getKey()));
-        colKey.setCellFactory(column -> commitOnFocusLostCell());
+        colKey.setCellFactory(column -> pathVariableCell(KeyValuePair::setKey));
         colKey.setOnEditCommit(e -> {
             e.getRowValue().setKey(e.getNewValue());
             updatePathTabTitle();
@@ -6686,13 +7776,13 @@ public class MainViewController {
 
         TableColumn<KeyValuePair, String> colVal = new TableColumn<>("Value");
         colVal.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getValue()));
-        colVal.setCellFactory(column -> commitOnFocusLostCell());
+        colVal.setCellFactory(column -> pathVariableCell(KeyValuePair::setValue));
         colVal.setOnEditCommit(e -> e.getRowValue().setValue(e.getNewValue()));
         colVal.setPrefWidth(260);
 
         TableColumn<KeyValuePair, String> colDesc = new TableColumn<>("Description");
         colDesc.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getDescription()));
-        colDesc.setCellFactory(column -> commitOnFocusLostCell());
+        colDesc.setCellFactory(column -> pathVariableCell(KeyValuePair::setDescription));
         colDesc.setOnEditCommit(e -> e.getRowValue().setDescription(e.getNewValue()));
         colDesc.setPrefWidth(220);
 
@@ -6735,7 +7825,7 @@ public class MainViewController {
         if (selectedStep == null || tblPathVars == null) return;
         List<String> detectedKeys = HttpRequestConfig.extractPathVariables(url);
 
-        List<KeyValuePair> currentVars = new ArrayList<>(tblPathVars.getItems());
+        List<KeyValuePair> currentVars = new ArrayList<>(selectedStep.getRequest().getPathVariables());
         Map<String, KeyValuePair> existingMap = new LinkedHashMap<>();
         for (KeyValuePair kv : currentVars) {
             if (kv.getKey() != null && !kv.getKey().isBlank()) {
@@ -6766,15 +7856,7 @@ public class MainViewController {
     }
 
     private void updatePathTabTitle() {
-        if (tabPath == null || tblPathVars == null) return;
-        long count = tblPathVars.getItems().stream()
-                .filter(kv -> kv.getKey() != null && !kv.getKey().isBlank())
-                .count();
-        if (count > 0) {
-            tabPath.setText("Path (" + count + ")");
-        } else {
-            tabPath.setText("Path");
-        }
+        updateEditApiTabBadges();
     }
 
 }

@@ -1,4 +1,4 @@
 -------------------------------------------------------------------------------
 Test set: com.loadtest.jmeter.JMeterEngineManagerTest
 -------------------------------------------------------------------------------
-Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 4.038 s -- in com.loadtest.jmeter.JMeterEngineManagerTest
+Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 21.31 s -- in com.loadtest.jmeter.JMeterEngineManagerTest

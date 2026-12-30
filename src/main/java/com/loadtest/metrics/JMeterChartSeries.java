@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class JMeterChartSeries {
+    public JMeterChartSeries() { this("", null); }
     private final String name;
     private final List<JMeterChartPoint> points = new ArrayList<>();
     private String color;
